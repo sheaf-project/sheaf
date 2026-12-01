@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from functools import partial
 
 import boto3
@@ -110,6 +111,20 @@ class S3Storage(StorageBackend):
         from sheaf.observability.metrics import s3_operations_total
         s3_operations_total.labels(op="list", outcome="success").inc()
         return keys
+
+    async def list_keys_with_modified(self, prefix: str) -> list[tuple[str, datetime]]:
+        def _list() -> list[tuple[str, datetime]]:
+            found = []
+            paginator = self.client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    # boto3 returns LastModified timezone-aware (UTC).
+                    found.append((obj["Key"], obj["LastModified"]))
+            return found
+
+        # Off the event loop: the paginator makes one blocking request per
+        # thousand keys.
+        return await observe_s3("list", self._run(_list))
 
     async def size(self, key: str) -> int:
         try:

@@ -7,8 +7,10 @@ configured backend (local-fs or S3) handles both; no separate path,
 no Postgres bytea bloat in backups.
 
 Payloads land under the `imports/` prefix with a UUID-derived key and
-are cleaned up when the job reaches a terminal state, or by the
-orphan-sweep job for anything left behind by a crashed runner.
+are deleted when the job ends, however it ends: finished by the runner,
+cancelled while pending, or parked after stalling. The hourly
+`sweep_import_payloads` job (services/jobs.py) removes whatever those
+paths could not: blobs whose job row is gone, or whose delete failed.
 """
 
 from __future__ import annotations
@@ -50,12 +52,11 @@ async def get_payload(key: str) -> bytes | None:
 async def delete_payload(key: str) -> None:
     """Best-effort cleanup. Backend exceptions are swallowed because
     the job row is the source of truth for whether an import 'happened';
-    a leftover payload blob is harmless and the orphan sweep will
-    eventually catch it."""
+    a blob this fails to delete is picked up by `sweep_import_payloads`."""
     # Don't let storage cleanup take down a finalize path, but the staged blob
     # is the user's raw import file (personal data), so a persistent delete
     # failure that leaves PII sitting in storage should be visible rather than
-    # silent - the orphan sweep is only a backstop.
+    # silent - the sweep is only a backstop.
     try:
         await get_storage().delete(key)
     except Exception:

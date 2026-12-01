@@ -1,5 +1,6 @@
 import abc
 import logging
+from datetime import datetime
 
 logger = logging.getLogger("sheaf.storage")
 
@@ -26,6 +27,11 @@ class StorageBackend(abc.ABC):
     @abc.abstractmethod
     async def list_keys(self, prefix: str) -> list[str]:
         """List all keys under a prefix."""
+
+    @abc.abstractmethod
+    async def list_keys_with_modified(self, prefix: str) -> list[tuple[str, datetime]]:
+        """List all keys under a prefix with each one's last-modified time
+        (timezone-aware UTC). For sweeps that must leave recent objects alone."""
 
     @abc.abstractmethod
     async def size(self, key: str) -> int:
