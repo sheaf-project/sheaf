@@ -32,7 +32,10 @@ _BASE = {
 
 
 def _settings(**overrides) -> Settings:
-    return Settings(**{**_BASE, **overrides})
+    # _env_file=None: these run on the host, where Settings would otherwise
+    # read the developer's own .env from the working directory. One with push
+    # credentials in it makes "set nothing" untrue and the default case fail.
+    return Settings(_env_file=None, **{**_BASE, **overrides})
 
 
 def test_a_default_instance_has_no_mobile_push():

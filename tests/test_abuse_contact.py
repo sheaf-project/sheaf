@@ -47,7 +47,7 @@ def test_literal_newline_escape_is_decoded(field):
     backslash-n in the abuse/DMCA popup.
     """
     raw = "Report abuse: abuse@example.net\\nDMCA agent: Someone, somewhere."
-    value = getattr(Settings(**{field: raw}), field)
+    value = getattr(Settings(_env_file=None, **{field: raw}), field)
     assert value == "Report abuse: abuse@example.net\nDMCA agent: Someone, somewhere."
 
 
@@ -75,7 +75,7 @@ def test_literal_newline_escape_is_decoded(field):
     ],
 )
 def test_escape_decoding_edge_cases(field, raw, expected):
-    assert getattr(Settings(**{field: raw}), field) == expected
+    assert getattr(Settings(_env_file=None, **{field: raw}), field) == expected
 
 
 def test_config_endpoint_exposes_key(client: httpx.Client):
