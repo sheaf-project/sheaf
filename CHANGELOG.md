@@ -6,6 +6,10 @@ All notable changes to Sheaf are documented here. The format is based on [Keep a
 
 ## [Unreleased]
 
+### Security
+
+- **An import's uploaded file and PluralKit token no longer outlive a job that was cancelled or abandoned.** Both were only cleared when the import runner finished a job. Cancelling an import while it was still queued left the uploaded export in storage and, for a live PluralKit import, the encrypted token in the job's row. A job the runner gave up on after it stalled three times kept both as well. The job row is deleted after 30 days, and from then on nothing referenced the file, so it stayed in storage indefinitely. Every way a job can end now removes them on the spot, and cancelling takes a lock so it cannot delete the file out from under an import that has just started. A new hourly job, `sweep_import_payloads`, clears what was already left behind (jobs cancelled or abandoned on earlier versions, and files whose job or account no longer exists) and catches anything a failed delete misses later; it leaves files under an hour old alone, since an upload is stored a moment before its job is recorded. Operators: nothing to configure. The first sweep after upgrading removes any leftovers under the `imports/` prefix of your storage, and it keeps running while `DESTRUCTIVE_JOBS_ENABLED` is off, because it removes transient uploads and not anything stored in a system.
+
 ## [1.7.3] - 2026-11-23
 
 ### Added

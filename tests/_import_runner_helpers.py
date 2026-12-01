@@ -10,6 +10,7 @@ Not a `test_*.py` module, so pytest does not collect it.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -56,6 +57,37 @@ asyncio.run(main())
         check=True,
         timeout=60,
     )
+
+
+def run_in_app(script: str) -> str:
+    """Run a Python snippet inside the app container and return its stdout.
+
+    For the things a test cannot see from the host: the app's storage
+    backend is a directory inside the container, with no published path.
+    """
+    proc = subprocess.run(
+        [
+            "docker", "compose", "-p", COMPOSE_PROJECT, "exec", "-T", "app",
+            "python", "-c", script,
+        ],
+        check=True,
+        timeout=60,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout
+
+
+def stored_keys(prefix: str) -> list[str]:
+    """Keys in the app's storage backend under `prefix`."""
+    out = run_in_app(
+        f"""
+import asyncio, json
+from sheaf.storage import get_storage
+print(json.dumps(sorted(asyncio.run(get_storage().list_keys({prefix!r})))))
+"""
+    )
+    return json.loads(out.strip().splitlines()[-1])
 
 
 def set_member_limit(client: httpx.Client, limit: int) -> None:

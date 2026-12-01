@@ -1317,7 +1317,7 @@ The webhook contract is provider-agnostic: anything that can compute the HMAC ca
 
 ## Background jobs
 
-A single job runner wakes on a timer and runs the scheduled sweeps: account deletions and their reminder emails, orphaned-file cleanup, the front-retention and revision-retention sweeps, poll purges, un-suspends, export builds and their cleanup, repeated reminders, stale-job recovery, provider email events, and the log/event retention sweeps below. Under [leader election](#multi-instance-deploys) exactly one replica runs them.
+A single job runner wakes on a timer and runs the scheduled sweeps: account deletions and their reminder emails, orphaned-file cleanup, the sweep for leftover import uploads, the front-retention and revision-retention sweeps, poll purges, un-suspends, export builds and their cleanup, repeated reminders, stale-job recovery, provider email events, and the log/event retention sweeps below. Under [leader election](#multi-instance-deploys) exactly one replica runs them.
 
 ```env
 JOB_CHECK_INTERVAL_MINUTES=15    # how often the runner wakes
