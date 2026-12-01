@@ -179,6 +179,33 @@ async def _claim_next_pending(db: AsyncSession) -> ImportJob | None:
     return job
 
 
+def scrub_job_payload(job: ImportJob) -> str | None:
+    """Strip what a terminal job must not keep; return its payload key.
+
+    Every path that ends a job goes through here - the runner's finalize,
+    the cancel of a pending job, and the stale-job recovery parking a job
+    that keeps stalling - because the two things below outlive the job
+    wherever one of those paths forgets them:
+
+    - The encrypted credential (the PK API token the user passed at
+      upload time), so a DB dump taken afterwards cannot leak it. The
+      non-secret metadata (options, selected ids) stays for the report.
+    - The uploaded payload, which is the user's raw export. Only the
+      row's pointer is cleared here. The caller deletes the blob with
+      `delete_payload` AFTER its commit, so a failed commit never leaves
+      a job that can still run pointing at a file that is gone.
+    """
+    if job.payload_metadata:
+        scrubbed = {
+            k: v for k, v in job.payload_metadata.items() if k != "encrypted_credential"
+        }
+        job.payload_metadata = scrubbed or None
+        flag_modified(job, "payload_metadata")
+    storage_key = job.payload_storage_key
+    job.payload_storage_key = None
+    return storage_key
+
+
 async def _finalize(
     job: ImportJob,
     db: AsyncSession,
@@ -192,19 +219,7 @@ async def _finalize(
     job.finished_at = datetime.now(UTC)
     if last_error is not None:
         job.last_error = last_error[:8000]
-    # Wipe credential-bearing metadata once the job is terminal so a
-    # compromised DB dump after the fact doesn't leak the PK API token
-    # the user passed at upload time. The storage blob is also deleted.
-    if job.payload_metadata:
-        # Keep non-secret metadata (options, selected ids) — only strip
-        # the encrypted-credential blob if present.
-        scrubbed = {
-            k: v for k, v in job.payload_metadata.items() if k != "encrypted_credential"
-        }
-        job.payload_metadata = scrubbed or None
-        flag_modified(job, "payload_metadata")
-    storage_key = job.payload_storage_key
-    job.payload_storage_key = None
+    storage_key = scrub_job_payload(job)
     if status is ImportJobStatus.COMPLETE:
         # Automated event: the user's data changed without a request the
         # account-activity surface would otherwise record. Lands in the

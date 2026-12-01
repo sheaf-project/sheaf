@@ -39,6 +39,7 @@ from sheaf.schemas.imports import (
     ImportJobRead,
     ImportJobSummary,
 )
+from sheaf.services.import_runner import scrub_job_payload
 from sheaf.services.import_storage import (
     delete_payload,
     make_payload_key,
@@ -110,9 +111,24 @@ async def _commit_new_job(
 
 
 async def _load_owned_job(
-    db: AsyncSession, *, user_id: uuid.UUID, job_id: uuid.UUID
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+    for_update: bool = False,
 ) -> ImportJob:
-    job = await db.get(ImportJob, job_id)
+    if for_update:
+        # Ownership is part of the WHERE so the row lock is only ever taken
+        # on the caller's own job.
+        stmt = (
+            select(ImportJob)
+            .where(ImportJob.id == job_id, ImportJob.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        job = (await db.execute(stmt)).scalar_one_or_none()
+    else:
+        job = await db.get(ImportJob, job_id)
     if job is None or job.user_id != user_id:
         # Same 404 either way — don't leak the existence of someone
         # else's job ids.
@@ -398,12 +414,24 @@ async def cancel_or_archive_import(
     drop out of the default history list. Running jobs can't be
     cancelled mid-flight in v1; user has to wait for the runner to
     finish or fail."""
-    job = await _load_owned_job(db, user_id=user.id, job_id=job_id)
+    # Locked, because cancelling now deletes the payload. The runner claims
+    # with FOR UPDATE SKIP LOCKED: while this request holds the row it passes
+    # the job over, and if it claimed first this waits for that commit and
+    # then reads `running` (409 below). Without the lock a cancel that raced
+    # the claim could delete the file under an import that had just started.
+    job = await _load_owned_job(
+        db, user_id=user.id, job_id=job_id, for_update=True
+    )
 
     if job.status == ImportJobStatus.PENDING.value:
         job.status = ImportJobStatus.CANCELLED.value
         job.finished_at = datetime.now(UTC)
+        # Nothing will run this job now, so the uploaded export and any
+        # credential go with it rather than waiting on a sweep.
+        storage_key = scrub_job_payload(job)
         await db.commit()
+        if storage_key:
+            await delete_payload(storage_key)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     if job.status == ImportJobStatus.RUNNING.value:

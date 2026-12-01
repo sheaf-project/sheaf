@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sheaf.config import SheafMode, settings
@@ -1004,7 +1004,8 @@ async def _recover_stale_imports(db: AsyncSession) -> dict:
     payload that reliably crashes the runner doesn't cycle forever.
     """
     from sheaf.models.import_job import ImportJob, ImportJobStatus
-    from sheaf.services.import_runner import append_event
+    from sheaf.services.import_runner import append_event, scrub_job_payload
+    from sheaf.services.import_storage import delete_payload
 
     cutoff = datetime.now(UTC) - timedelta(
         minutes=settings.import_stale_running_minutes
@@ -1022,11 +1023,18 @@ async def _recover_stale_imports(db: AsyncSession) -> dict:
 
     reset = 0
     parked = 0
+    parked_payloads: list[str] = []
     for job in stale:
         job.failed_attempts += 1
         if job.failed_attempts >= _IMPORT_MAX_ATTEMPTS:
             job.status = ImportJobStatus.FAILED.value
             job.finished_at = datetime.now(UTC)
+            # Parked means nothing will run it again, so its payload and
+            # credential go now. A job reset to pending below keeps both:
+            # the retry needs them.
+            storage_key = scrub_job_payload(job)
+            if storage_key:
+                parked_payloads.append(storage_key)
             job.last_error = (
                 f"import worker did not finish; gave up after "
                 f"{job.failed_attempts} stalled attempts"
@@ -1053,9 +1061,118 @@ async def _recover_stale_imports(db: AsyncSession) -> dict:
             job.status,
         )
     await db.commit()
+    for storage_key in parked_payloads:
+        await delete_payload(storage_key)
     return {
         "items_processed": len(stale),
         "details": f"{reset} reset to pending, {parked} parked failed",
+    }
+
+
+# How long a blob under the import-payload prefix may sit with no job
+# pointing at it before the sweep removes it. An upload is written to
+# storage BEFORE its job row is committed, so a payload that has only just
+# arrived legitimately has no row yet; an hour is far outside that window
+# (one request) and still short next to how long an orphan would otherwise
+# stay, which is forever.
+_IMPORT_PAYLOAD_ORPHAN_GRACE = timedelta(hours=1)
+
+# Keys per `IN (...)` when checking which blobs a job row still points at.
+_IMPORT_PAYLOAD_SWEEP_CHUNK = 500
+
+
+async def _sweep_import_payloads(db: AsyncSession) -> dict:
+    """Remove import payloads and credentials nothing will use again.
+
+    Every path that ends a job scrubs it on the spot (see
+    `import_runner.scrub_job_payload`), so in the steady state this finds
+    nothing. It is the backstop for what those paths cannot cover:
+
+    - Jobs that ended before every terminal path scrubbed: a job cancelled
+      or parked by an older version still holds its payload pointer and
+      its encrypted credential.
+    - Blobs with no job at all: the account was deleted (job rows cascade
+      with the user, storage does not), the process died between the
+      upload and the row's commit, or a best-effort delete failed.
+
+    The payload is the user's raw export, so "harmless litter" is the
+    wrong way to think about a blob left behind here.
+    """
+    from sheaf.models.import_job import ImportJob, ImportJobStatus
+    from sheaf.services.import_runner import scrub_job_payload
+    from sheaf.services.import_storage import IMPORT_PAYLOAD_PREFIX, delete_payload
+    from sheaf.storage import get_storage
+
+    terminal = [
+        ImportJobStatus.COMPLETE.value,
+        ImportJobStatus.FAILED.value,
+        ImportJobStatus.CANCELLED.value,
+    ]
+
+    # Pass 1: terminal rows that still carry a payload pointer or a
+    # credential. Locked so a concurrent archive of the same row cannot
+    # interleave with the scrub.
+    result = await db.execute(
+        select(ImportJob)
+        .where(
+            ImportJob.status.in_(terminal),
+            or_(
+                ImportJob.payload_storage_key.is_not(None),
+                ImportJob.payload_metadata.has_key("encrypted_credential"),
+            ),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    unscrubbed = list(result.scalars().all())
+    scrubbed_payloads: list[str] = []
+    for job in unscrubbed:
+        storage_key = scrub_job_payload(job)
+        if storage_key:
+            scrubbed_payloads.append(storage_key)
+    await db.commit()
+    for storage_key in scrubbed_payloads:
+        await delete_payload(storage_key)
+
+    # Pass 2: blobs no job row points at. After pass 1 the only rows that
+    # hold a pointer are pending or running, which is exactly the set whose
+    # payload must survive, so "some row still points at this key" is the
+    # whole liveness test. Recent blobs are left alone (see the grace
+    # constant above).
+    cutoff = datetime.now(UTC) - _IMPORT_PAYLOAD_ORPHAN_GRACE
+    candidates = [
+        key
+        for key, modified in await get_storage().list_keys_with_modified(
+            IMPORT_PAYLOAD_PREFIX
+        )
+        if modified < cutoff
+    ]
+    orphans = 0
+    for start in range(0, len(candidates), _IMPORT_PAYLOAD_SWEEP_CHUNK):
+        chunk = candidates[start : start + _IMPORT_PAYLOAD_SWEEP_CHUNK]
+        held = set(
+            (
+                await db.execute(
+                    select(ImportJob.payload_storage_key).where(
+                        ImportJob.payload_storage_key.in_(chunk)
+                    )
+                )
+            ).scalars()
+        )
+        for key in chunk:
+            if key in held:
+                continue
+            await delete_payload(key)
+            orphans += 1
+    if unscrubbed or orphans:
+        logger.info(
+            "import payload sweep: scrubbed %d ended job(s), removed %d "
+            "orphaned payload(s)",
+            len(unscrubbed),
+            orphans,
+        )
+    return {
+        "items_processed": len(unscrubbed) + orphans,
+        "details": f"{len(unscrubbed)} ended jobs scrubbed, {orphans} orphans removed",
     }
 
 
@@ -1334,6 +1451,22 @@ def _register_all_jobs() -> None:
         description="Reset ImportJob rows stuck running after a worker crash",
         func=_recover_stale_imports,
         interval_seconds=lambda: settings.import_stale_running_minutes * 60,
+    )
+
+    # NOT marked destructive, like cleanup_import_jobs and cleanup_export_jobs
+    # beside it. What it removes is a transient copy the user uploaded, never
+    # anything stored in their system, so a wrong delete costs a re-upload and
+    # cannot be the retention bug an incident pause is hunting. Freezing it
+    # would instead leave raw exports and PluralKit tokens sitting past the
+    # "never outlive the job" lifetime the import docs promise.
+    register_job(
+        name="sweep_import_payloads",
+        description=(
+            "Delete import payloads and credentials left behind by ended "
+            "or vanished jobs"
+        ),
+        func=_sweep_import_payloads,
+        interval_seconds=lambda: 3600,  # hourly
     )
 
     # Background refresher for DB- and Redis-sourced metrics gauges.

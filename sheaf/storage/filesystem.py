@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import aiofiles
 import aiofiles.os
 
@@ -51,6 +53,23 @@ class FilesystemStorage(StorageBackend):
             if path.is_file():
                 keys.append(str(path.relative_to(self.root)))
         return keys
+
+    async def list_keys_with_modified(self, prefix: str) -> list[tuple[str, datetime]]:
+        base = self._safe_path(prefix)
+        if not base.exists():
+            return []
+        found = []
+        for path in base.rglob("*"):
+            try:
+                if not path.is_file():
+                    continue
+                modified = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+            except FileNotFoundError:
+                # Deleted between the walk and the stat (a job finishing
+                # mid-sweep). Nothing left to report.
+                continue
+            found.append((str(path.relative_to(self.root)), modified))
+        return found
 
     async def size(self, key: str) -> int:
         path = self._safe_path(key)

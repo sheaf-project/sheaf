@@ -48,9 +48,11 @@ twice returns the original job instead of starting a second one, so a retried re
 double-clicked button cannot import your data twice.
 
 Credentials never outlive the job that needs them. A PluralKit token or a Prism passphrase
-is encrypted at rest against that job's own id and wiped when the job finalises, along with
-the uploaded file itself. The report row lives on afterwards so you can still read what
-happened.
+is encrypted at rest against that job's own id and wiped when the job ends, along with the
+uploaded file itself. That holds however the job ends: finished by the runner, cancelled
+while still pending, or given up on after stalling. An hourly sweep removes any uploaded
+file that slipped past that, such as one whose account was deleted while its job was still
+queued. The report row lives on afterwards so you can still read what happened.
 
 ---
 

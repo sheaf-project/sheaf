@@ -698,6 +698,7 @@ def test_expected_jobs_are_marked_destructive():
         "cleanup_security_events",
         "cleanup_job_logs",
         "cleanup_import_jobs",
+        "sweep_import_payloads",
         "cleanup_notification_outbox",
         "cleanup_export_jobs",
         "tick_repeated_reminders",
