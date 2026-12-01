@@ -251,6 +251,20 @@ def blind_index(value: str) -> str:
     ).hexdigest()
 
 
+def blind_index_exact(value: str) -> str:
+    """Keyed HMAC-SHA-256 blind index with no normalisation.
+
+    For opaque identifiers minted by another service, where case and
+    whitespace are part of the value: folding them the way `blind_index`
+    does for names and emails could make two different ids collide.
+    Domain-separated from `blind_index`, so the same string indexed both
+    ways gives unrelated digests.
+    """
+    return hmac.new(
+        _blind_index_key(), b"exact\x00" + value.encode(), hashlib.sha256,
+    ).hexdigest()
+
+
 def hash_share_token(token: str) -> str:
     """Keyed HMAC-SHA-256 hash of a share-link token for DB storage.
 

@@ -56,6 +56,58 @@ queued. The report row lives on afterwards so you can still read what happened.
 
 ---
 
+## How members are matched
+
+An import has to decide, for each member in the file, whether it is somebody you already
+have. A name does not decide that: two members can share one, and a member can be renamed.
+What does, in order:
+
+1. **The id the source gave it.** Every format except Tupperbox identifies its members
+   with an id of its own. Sheaf remembers the ids each member arrived with, so importing
+   from the same place again finds the same members however they have been renamed since.
+   A Sheaf backup restored over the system it came from recognises every member this way
+   with nothing needing to have been remembered.
+2. **A cross-reference.** Some apps record which member this is somewhere else:
+   SimplyPlural and Prism keep the PluralKit id of a member they sync with PluralKit. When
+   exactly one member in the file carries such an id and exactly one of yours has it, they
+   are the same member. This is what joins up a system imported from two apps.
+3. **The name, when it is unambiguous.** One member in the file with that name, and one of
+   yours with it that has not already been matched. A member that already has a
+   *different* id from the same account of the same app is never matched this way: the
+   source itself is saying they are two members.
+
+Anything else arrives as a new member. That includes the case where only the name could
+have matched but more than one member uses it, in the file or in your system: the import
+adds new members rather than guess which is which, and the job report lists them.
+
+Two members in one file are always two members, even when they share a name.
+
+What happens to a matched member depends on the conflict option:
+
+| Option | A matched member | A member with no match |
+| --- | --- | --- |
+| `skip` (default) | Left exactly as they are, avatar and banner included. The file's history (fronts, group memberships, tags, field values, journals) is attached to them. | Created |
+| `update` | The details in the file replace theirs; anything the file does not have is left alone. History is attached. | Created |
+| `create` | Not looked for. | Every member in the file is created |
+
+A few specifics:
+
+- A Tupperbox id is a bare number, and the export does not say whose account it is from,
+  so it only counts together with the name.
+- A member that is waiting out a System Safety deletion is only ever matched by its id,
+  never by name or cross-reference.
+- The same id arriving under a *different* account of the same app (which is what a copied
+  account produces) is not treated as the same member. Those arrive as new members, and
+  the report says so.
+
+The ids are stored encrypted, and they are part of your export, so a restore (or another
+app reading a PluralPort export) can still recognise your members by them.
+
+Only one import runs at a time for a given system; a second one queued alongside waits
+for the first to finish.
+
+---
+
 ## PluralKit import
 
 PluralKit is a Discord-first plural system bot with a different data model
@@ -163,13 +215,15 @@ without exposing the token in the response.
 
 ### Re-running an import
 
-Imports are additive. Running the same import twice will create duplicate
-members, groups, and fronts. There's no de-dup pass against existing
-`pluralkit_id` matches in v1; if you want to refresh from PK, delete the
-old members first or import into a fresh Sheaf system.
+Running the same import again does not duplicate anything. Members are
+recognised by their PluralKit ids (both the short one and the uuid, so a
+member whose short id was changed in PluralKit is still found), groups by
+name, and front intervals by their exact times and members. See
+[How members are matched](#how-members-are-matched) for the rules and for
+what the `update` and `create` options do instead.
 
-A bidirectional PK sync (with conflict resolution and de-dup) is in the
-roadmap as a separate feature on top of one-shot import.
+A bidirectional PK sync (with conflict resolution) is in the roadmap as a
+separate feature on top of one-shot import.
 
 ### Things that don't have a PK equivalent
 
@@ -189,7 +243,9 @@ The SP importer parses the JSON file from SP's data export. It supports the
 same preview-then-import flow as PK and covers:
 
 - System profile (name, description, color).
-- Members with avatar, pronouns, color, description, birthday, privacy.
+- Members with avatar, pronouns, color, description, birthday, privacy. A member
+  SimplyPlural syncs with PluralKit also brings its PluralKit id across, which
+  is how the same member imported from both apps ends up as one member.
 - Custom fronts (imported as Members with `is_custom_front=true`, so they
   show up in the fronter list and groups but are excluded from member-count
   statistics and listed separately on the Members page). Every importer that
@@ -261,10 +317,12 @@ preview works out which one you handed it.
 
 **The JSON** (`source=sheaf_file`), from `GET /v1/export`. Brings members, fronts, groups,
 tags, custom fields, relationships, journal entries, messages and polls. It is idempotent:
-members are matched against your existing roster, other records by exact match, so
-re-importing the same file does not duplicate your system. Image *bytes* are not in this
-file, so internal image references are stripped rather than left pointing at keys that do
-not exist on the instance you are importing into.
+members are [matched](#how-members-are-matched) against your existing roster, other
+records by exact match, so re-importing the same file does not duplicate your system. The
+file also carries the ids each member was imported under, so a system restored from a
+backup still recognises its members when their original app is imported again. Image
+*bytes* are not in this file, so internal image references are stripped rather than left
+pointing at keys that do not exist on the instance you are importing into.
 
 **The with-images zip** (`source=sheaf_archive`), from `POST /v1/export/jobs`. The same
 walk, plus the images: every image the JSON references is restored as your own uploaded

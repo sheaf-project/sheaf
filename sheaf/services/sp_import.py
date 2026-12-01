@@ -58,12 +58,16 @@ from sheaf.services.import_content_dedup import (
     normalize_front_interval,
 )
 from sheaf.services.import_dedup import (
+    APP_PLURALKIT,
+    APP_SIMPLY_PLURAL,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
@@ -456,6 +460,9 @@ async def run_import(
     # Both members and custom fronts are Member rows and count toward the
     # cap; under skip/update a pure re-import adds nothing.
     member_candidates: list[tuple[Member, str]] = []
+    # What the match planner is told about each candidate, members first and
+    # custom fronts after, in the order the two loops below resolve them.
+    incoming: list[IncomingMember] = []
     # SP id -> plaintext name, used to rewrite chat mention tokens later.
     sp_id_to_name: dict[str, str] = {}
     for sp_m in sp_members:
@@ -492,9 +499,23 @@ async def run_import(
             ),
             avatar_url=_sp_avatar_url(sp_m, sp_owner_id),
             color=_normalize_color(sp_m.get("color")),
+            pluralkit_id=_sp_pluralkit_id(sp_m),
             privacy=_map_privacy(sp_m.get("private", True)),
         )
         member_candidates.append((member, sp_id))
+        incoming.append(
+            IncomingMember.of(
+                member,
+                key=sp_id,
+                refs=[source_ref(APP_SIMPLY_PLURAL, "members", sp_id, sp_owner_id)],
+                # SimplyPlural's own record of which PluralKit member this
+                # is, so the two apps' copies of one member find each other
+                # whichever is imported first.
+                cross_refs=[
+                    source_ref(APP_PLURALKIT, "members", _sp_pluralkit_id(sp_m))
+                ],
+            )
+        )
 
     # --- Custom fronts → imported as Members with is_custom_front=True ---
     # SP's "frontStatuses" are non-counting fronting entities like "Asleep"
@@ -538,19 +559,27 @@ async def run_import(
                 fronting_private=default_fronting_private(is_custom_front=True),
             )
             custom_front_candidates.append((member, sp_id))
+            incoming.append(
+                IncomingMember.of(
+                    member,
+                    key=sp_id,
+                    refs=[
+                        source_ref(
+                            APP_SIMPLY_PLURAL, "frontStatuses", sp_id, sp_owner_id
+                        )
+                    ],
+                )
+            )
 
     # Match against existing roster, then hard-fail before writing anything
     # if the NEW rows would blow the cap.
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [
-            candidate_key(m)
-            for m, _ in (*member_candidates, *custom_front_candidates)
-        ],
-        index=index,
-        strategy=options.conflict_strategy,
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        incoming, index=index, strategy=options.conflict_strategy
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
+    member_entries = plan.entries[: len(member_candidates)]
+    custom_front_entries = plan.entries[len(member_candidates) :]
 
     # Per-import row caps (bomb protection). Beyond members / custom fronts, SP
     # writes front-history rows, custom fields, groups and chat messages; count
@@ -581,9 +610,10 @@ async def run_import(
     # The map points at the resolved row (created / skipped / updated) so
     # later sections (fronts, custom fields, groups) link correctly.
     sp_id_to_member: dict[str, Member] = {}
-    for member, sp_id in member_candidates:
+    for (member, sp_id), entry in zip(member_candidates, member_entries, strict=True):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -602,9 +632,12 @@ async def run_import(
         sp_id_to_member[sp_id] = resolution.member
 
     sp_id_to_custom_front: dict[str, Member] = {}
-    for member, sp_id in custom_front_candidates:
+    for (member, sp_id), entry in zip(
+        custom_front_candidates, custom_front_entries, strict=True
+    ):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -624,6 +657,8 @@ async def run_import(
 
     # Flush to get member IDs assigned
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    warnings.extend(plan.warnings())
 
     # Combined lookup for front history references
     all_sp_to_member = {**sp_id_to_member, **sp_id_to_custom_front}
@@ -1110,6 +1145,22 @@ def _sp_avatar_url(obj: dict, owner_id: str | None) -> str | None:
             f"{_SP_AVATAR_BASE}/{owner}/{avatar_uuid}"
         )
     return None
+
+
+def _sp_pluralkit_id(sp_m: dict) -> str | None:
+    """The PluralKit member id SimplyPlural keeps on a member it syncs with
+    PluralKit (`pkId`), or None.
+
+    Dropped rather than clamped when it is longer than a PluralKit id can
+    be: a shortened id is a different id, and this one is matched on.
+    """
+    pk_id = _coerce_str(sp_m.get("pkId"))
+    if not pk_id:
+        return None
+    pk_id = pk_id.strip()
+    if not pk_id or len(pk_id) > il.M_PLURALKIT_ID.limit:
+        return None
+    return pk_id
 
 
 def _map_privacy(private: object) -> str:

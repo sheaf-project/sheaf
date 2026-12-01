@@ -334,6 +334,9 @@ async def run_import(
         db,
         member_ids=member_ids,
         conflict_strategy=conflict_strategy,
+        # Must describe the members exactly as the walk below will, or the
+        # two could count a different number of new ones.
+        own_ids=section_options.get("own_ids", True),
     )
     await enforce_import_member_cap(db, system, new_members)
 

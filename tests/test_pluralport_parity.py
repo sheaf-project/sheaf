@@ -80,6 +80,14 @@ DISPOSITION: dict[str, dict[str, object]] = {
         # so a round-trip never returns someone less protected.
         "never_shareable": EXT, "fronting_private": EXT,
     },
+    "MemberSourceRef": {
+        # Each stored ref is a SourceRef on the member: these three are its
+        # fields (PluralKit's two ids pair up into one, as `id` and `uuid`).
+        "app": CORE, "collection": CORE, "source_id": CORE,
+        # A core SourceRef has no account, origin or timestamp, so the full
+        # refs also ride extensions.sheaf.source_refs on the member.
+        "account": EXT, "origin": EXT, "created_at": EXT,
+    },
     "Front": {
         "started_at": CORE, "ended_at": CORE, "custom_status": CORE,
     },

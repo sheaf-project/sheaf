@@ -412,13 +412,17 @@ async def import_switches(
         if not hids:
             continue
 
-        members = []
+        # Keyed by id: two HIDs can resolve to one member (a file that
+        # repeats a member, a member holding two refs), and front_members
+        # takes each member once per front.
+        by_id: dict[uuid.UUID, Member] = {}
         for hid in hids:
             member = hid_to_member.get(hid)
             if member is None:
                 missing_hids.add(hid)
                 continue
-            members.append(member)
+            by_id.setdefault(member.id, member)
+        members = list(by_id.values())
 
         if not members:
             # All referenced members were filtered out; treat as "nobody fronting".

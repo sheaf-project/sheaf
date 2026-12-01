@@ -855,3 +855,58 @@ def test_prism_reimport_is_idempotent(auth_client: httpx.Client):
         "board_posts_imported",
     ):
         assert counts.get(key, 0) == 0, (key, counts)
+
+
+# --- A matched member's images under skip and update ---------------------------
+
+
+def _reimport_with_new_pictures(client: httpx.Client, *, options: dict | None) -> dict:
+    """Import a headmate with an avatar and banner, then import the same
+    headmate again carrying different ones. Returns the before/after state."""
+    payload, media = _make_export(with_avatar=True)
+    payload["headmates"][0]["profileHeaderImageData"] = _b64_png(6)
+    _run_payload(client, payload, media)
+    before = _members_by_name(client)["Member-A"]
+    files_before = _file_keys(client)
+
+    payload["headmates"][0]["profilePhotoData"] = _b64_png(8)
+    payload["headmates"][0]["profileHeaderImageData"] = _b64_png(10)
+    envelope = synthesize_envelope(payload, _PASSPHRASE, media_blobs=media)
+    job = _post_file(client, envelope, options=options)
+    drive_import_runner()
+    final = wait_for_terminal(client, job["id"])
+    assert final["status"] == "complete", final
+    return {
+        "final": final,
+        "before": before,
+        "after": _members_by_name(client)["Member-A"],
+        "files_before": files_before,
+        "files_after": _file_keys(client),
+    }
+
+
+def test_skip_leaves_a_matched_members_images_alone(auth_client: httpx.Client):
+    """Skip means the member is left as they are. The avatar pass used to run
+    over every headmate whatever happened to it, so a re-import replaced the
+    pictures of members it had just reported as skipped."""
+    got = _reimport_with_new_pictures(auth_client, options=None)
+
+    assert got["final"]["counts"]["members_skipped"] >= 1
+    assert got["final"]["counts"].get("avatars_imported", 0) == 0
+    assert got["final"]["counts"].get("banners_imported", 0) == 0
+    assert got["after"]["avatar_url"] == got["before"]["avatar_url"]
+    assert got["after"]["banner_url"] == got["before"]["banner_url"]
+    # Nothing was uploaded for them either.
+    assert got["files_after"] == got["files_before"]
+
+
+def test_update_replaces_a_matched_members_images(auth_client: httpx.Client):
+    got = _reimport_with_new_pictures(
+        auth_client, options={"conflict_strategy": "update"}
+    )
+
+    assert got["final"]["counts"]["members_updated"] >= 1
+    assert got["final"]["counts"]["avatars_imported"] == 1
+    assert got["final"]["counts"]["banners_imported"] == 1
+    assert got["after"]["avatar_url"] != got["before"]["avatar_url"]
+    assert got["after"]["banner_url"] != got["before"]["banner_url"]

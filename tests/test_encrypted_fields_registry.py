@@ -181,6 +181,8 @@ _GOLDEN_BINDINGS = {
     "member_name_aad": ("members", "name"),
     "member_description_aad": ("members", "description"),
     "member_note_aad": ("members", "note"),
+    "member_source_ref_source_id_aad": ("member_source_refs", "source_id"),
+    "member_source_ref_account_aad": ("member_source_refs", "account"),
     "system_note_aad": ("systems", "note"),
     # Frozen at the pre-rename OpenPlural name: this AAD is baked into
     # every encrypted archive blob in production (see encrypted_fields).

@@ -220,6 +220,9 @@ async def _run_json(job: ImportJob, db: AsyncSession, blob: bytes) -> None:
         reminders=options.reminders,
         notifications=options.notifications,
         relationships=options.relationships,
+        # A PluralPort `id` is local to the file. What identifies a record
+        # is its source_refs chain, which to_native carries across.
+        own_ids=False,
     )
     _base_counts(job, result)
     for warning in result.warnings:
@@ -297,6 +300,7 @@ async def _run_archive(
         reminders=options.reminders,
         notifications=options.notifications,
         relationships=options.relationships,
+        own_ids=False,
     )
     base = result.base
     _base_counts(job, base)

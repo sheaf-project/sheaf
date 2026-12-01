@@ -73,12 +73,15 @@ from sheaf.services.import_content_dedup import (
     normalize_front_interval,
 )
 from sheaf.services.import_dedup import (
+    APP_BERRYTREE,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
@@ -623,6 +626,9 @@ async def run_import(
     # Build member + custom-front candidates first (no DB writes), so the
     # member-cap check below counts only the rows this run would CREATE.
     member_candidates: list[tuple[Member, str]] = []
+    # What the match planner is told about each candidate, members first and
+    # custom fronts after, in the order the two loops below resolve them.
+    incoming: list[IncomingMember] = []
     avatars_dropped = 0
     for bt_m in bt_members:
         bt_id = _nonempty(bt_m.get("id")) or ""
@@ -678,6 +684,15 @@ async def run_import(
             # action, and the timestamp is only used for ordering.
             member.archived_at = datetime.now(UTC)
         member_candidates.append((member, bt_id))
+        incoming.append(
+            IncomingMember.of(
+                member,
+                key=bt_id,
+                refs=[
+                    source_ref(APP_BERRYTREE, "members", bt_id, bt_m.get("user_id"))
+                ],
+            )
+        )
 
     # --- Custom statuses -> custom fronts ---
     fronting_types, bt_custom_fronts = _split_custom_statuses(data)
@@ -724,19 +739,30 @@ async def run_import(
             if created:
                 member.created_at = created
             custom_front_candidates.append((member, bt_id))
+            incoming.append(
+                IncomingMember.of(
+                    member,
+                    key=bt_id,
+                    refs=[
+                        source_ref(
+                            APP_BERRYTREE,
+                            "custom_statuses",
+                            bt_id,
+                            bt_cf.get("user_id"),
+                        )
+                    ],
+                )
+            )
 
     # Match against the existing roster, then hard-fail before writing
     # anything if the NEW rows would blow the tier cap.
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [
-            candidate_key(m)
-            for m, _ in (*member_candidates, *custom_front_candidates)
-        ],
-        index=index,
-        strategy=options.conflict_strategy,
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        incoming, index=index, strategy=options.conflict_strategy
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
+    member_entries = plan.entries[: len(member_candidates)]
+    custom_front_entries = plan.entries[len(member_candidates) :]
 
     # Per-import row caps (bomb protection). Gross counts: dedup/skip only
     # reduces the real write count.
@@ -754,9 +780,10 @@ async def run_import(
     )
 
     bt_id_to_member: dict[str, Member] = {}
-    for member, bt_id in member_candidates:
+    for (member, bt_id), entry in zip(member_candidates, member_entries, strict=True):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -776,9 +803,12 @@ async def run_import(
             bt_id_to_member[bt_id] = resolution.member
 
     bt_id_to_custom_front: dict[str, Member] = {}
-    for member, bt_id in custom_front_candidates:
+    for (member, bt_id), entry in zip(
+        custom_front_candidates, custom_front_entries, strict=True
+    ):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -798,6 +828,8 @@ async def run_import(
             bt_id_to_custom_front[bt_id] = resolution.member
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    warnings.extend(plan.warnings())
 
     if avatars_dropped:
         warnings.append(

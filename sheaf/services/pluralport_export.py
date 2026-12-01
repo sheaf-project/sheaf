@@ -102,6 +102,71 @@ def _internal_key(url: str) -> str | None:
     return _to_internal_key(url)
 
 
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _member_source_refs(m: dict) -> list[dict]:
+    """A member's `source_refs` chain: the ids it was imported under, then
+    Sheaf's own.
+
+    The spec asks an app that re-exports a record to keep the refs it
+    arrived with and append its own, so the next app along can still match
+    the record to what it already has. The native export carries the stored
+    ones (`source_refs`) and the PluralKit short id (`pluralkit_id`).
+
+    PluralKit names a member twice, and a SourceRef has room for both: the
+    short id in `id`, the stable one in `uuid`. The two are stored as
+    separate refs and paired up again here.
+    """
+    pk_short: list[str] = []
+    pk_uuid: list[str] = []
+    if isinstance(m.get("pluralkit_id"), str) and m["pluralkit_id"]:
+        pk_short.append(m["pluralkit_id"])
+    inherited: list[dict] = []
+    for ref in m.get("source_refs") or []:
+        if not isinstance(ref, dict):
+            continue
+        app, collection, ref_id = ref.get("app"), ref.get("collection"), ref.get("id")
+        if not (isinstance(app, str) and isinstance(collection, str)):
+            continue
+        if not isinstance(ref_id, str) or not ref_id:
+            continue
+        if app == "pluralkit" and collection == "members":
+            (pk_uuid if _is_uuid(ref_id) else pk_short).append(ref_id)
+        else:
+            inherited.append({"app": app, "collection": collection, "id": ref_id})
+    pk_short = list(dict.fromkeys(pk_short))
+    pk_uuid = list(dict.fromkeys(pk_uuid))
+
+    chain: list[dict] = []
+    if pk_short:
+        first = {"app": "pluralkit", "collection": "members", "id": pk_short[0]}
+        if pk_uuid:
+            first["uuid"] = pk_uuid.pop(0)
+        chain.append(first)
+    chain.extend(
+        {"app": "pluralkit", "collection": "members", "id": extra}
+        for extra in (*pk_short[1:], *pk_uuid)
+    )
+    chain.extend(inherited)
+    if isinstance(m.get("id"), str) and m["id"]:
+        chain.append({"app": "sheaf", "collection": "members", "id": m["id"]})
+    # Drop exact repeats (an inherited ref that is this member's own id).
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for ref in chain:
+        key = tuple(sorted(ref.items()))
+        if key not in seen:
+            seen.add(key)
+            out.append(ref)
+    return out
+
+
 def _birthday(raw: str | None) -> dict | None:
     """Map Sheaf's ``"MM-DD"`` / ``"YYYY-MM-DD"`` birthday string to an
     PluralPort precision-aware Birthday sub-record."""
@@ -234,11 +299,7 @@ def build_envelope(
     for m in native.get("members", []):
         if not isinstance(m, dict):
             continue
-        source_refs = []
-        if m.get("pluralkit_id"):
-            source_refs.append(
-                {"app": "pluralkit", "collection": "members", "id": m["pluralkit_id"]}
-            )
+        source_refs = _member_source_refs(m)
         m_ext = {
             "note": m.get("note"),
             "emoji": m.get("emoji"),
@@ -250,6 +311,11 @@ def build_envelope(
             # PluralPort never returns a member less protected than they were.
             "never_shareable": m.get("never_shareable"),
             "fronting_private": m.get("fronting_private"),
+            # The stored refs in full. A core SourceRef has no room for the
+            # account an id belongs to, or for when and how it was recorded,
+            # so a Sheaf-to-Sheaf trip through PluralPort would otherwise
+            # hand them back poorer than they left.
+            "source_refs": m.get("source_refs") or None,
         }
         members.append(
             {

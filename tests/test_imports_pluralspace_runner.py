@@ -618,3 +618,58 @@ def test_ps_reimport_is_idempotent(auth_client: httpx.Client):
         "polls_skipped",
     ):
         assert counts.get(key, 0) >= 1, (key, counts)
+
+
+# --- A matched member's avatar under skip and update ----------------------------
+
+
+def _other_png() -> bytes:
+    """A valid PNG that is not _TINY_PNG."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (6, 6), (16, 96, 200, 255)).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _reimport_with_a_new_avatar(client: httpx.Client, *, options: dict | None) -> dict:
+    data = _sample_data(with_avatar=True)
+    first = _post_file(
+        client, _build_zip(data, media={"media/member-avatar-alpha.png": _TINY_PNG})
+    )
+    drive_import_runner()
+    assert wait_for_terminal(client, first["id"])["status"] == "complete"
+    before = {m["id"]: m["avatar_url"] for m in client.get("/v1/members").json()}
+    assert any(before.values()), before
+
+    second = _post_file(
+        client,
+        _build_zip(data, media={"media/member-avatar-alpha.png": _other_png()}),
+        options=options,
+    )
+    drive_import_runner()
+    final = wait_for_terminal(client, second["id"])
+    assert final["status"] == "complete", final
+    after = {m["id"]: m["avatar_url"] for m in client.get("/v1/members").json()}
+    return {"final": final, "before": before, "after": after}
+
+
+def test_skip_leaves_a_matched_members_avatar_alone(auth_client: httpx.Client):
+    """Skip means the member is left as they are. The avatar pass used to run
+    over every member in the file, so a re-import replaced the avatar of
+    members it had just reported as skipped."""
+    got = _reimport_with_a_new_avatar(auth_client, options=None)
+
+    assert got["final"]["counts"]["members_skipped"] >= 1
+    assert got["final"]["counts"].get("avatars_imported", 0) == 0
+    assert got["after"] == got["before"]
+
+
+def test_update_replaces_a_matched_members_avatar(auth_client: httpx.Client):
+    got = _reimport_with_a_new_avatar(
+        auth_client, options={"conflict_strategy": "update"}
+    )
+
+    assert got["final"]["counts"]["members_updated"] >= 1
+    assert got["final"]["counts"]["avatars_imported"] == 1
+    assert got["after"] != got["before"]

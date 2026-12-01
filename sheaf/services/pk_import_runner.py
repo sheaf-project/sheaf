@@ -26,11 +26,14 @@ from sheaf.models.import_job import ImportJob, ImportJobSource
 from sheaf.models.member import Member
 from sheaf.schemas.pk_import import PKImportOptions
 from sheaf.services.import_dedup import (
-    candidate_key,
-    count_new_members,
+    APP_PLURALKIT,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_limits import ClampReport, enforce_import_row_caps
 from sheaf.services.import_parsing import (
@@ -105,7 +108,14 @@ async def _process_pk_export(
     # the member-cap check below counts only the rows this run would
     # actually CREATE. Under skip/update a pure re-import adds nothing
     # and must not trip the cap.
+    # PluralKit names its members twice: the short id people type, and a
+    # uuid that survives the short id being changed. Either identifies the
+    # member. The system is named by its uuid only: its short id can be
+    # changed too, and an account label that moved between two exports of
+    # one system would make them look like two accounts.
+    pk_system = parsed.get("uuid")
     candidates: list[tuple[Member, str]] = []
+    incoming: list[IncomingMember] = []
     for pk_m in pk_members:
         # Defensive: each member runs in its own try so one bad row
         # doesn't kill the whole batch. Bad rows append an error event
@@ -134,17 +144,26 @@ async def _process_pk_export(
                 record_ref=str(hid_for_event) if hid_for_event else None,
             )
             continue
-        candidates.append((member, str(hid_for_event or "")))
+        hid = str(hid_for_event or "")
+        candidates.append((member, hid))
+        incoming.append(
+            IncomingMember.of(
+                member,
+                key=hid,
+                refs=[
+                    source_ref(APP_PLURALKIT, "members", pk_m.get("id"), pk_system),
+                    source_ref(APP_PLURALKIT, "members", pk_m.get("uuid"), pk_system),
+                ],
+            )
+        )
 
     # Match against members already in the system. Hard-fail before
     # writing anything if the NEW members would blow the cap.
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(m) for m, _ in candidates],
-        index=index,
-        strategy=options.conflict_strategy,
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        incoming, index=index, strategy=options.conflict_strategy
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). PK builds only fronts (from switch
     # history) and groups beyond members; count each enabled section's source
@@ -160,9 +179,10 @@ async def _process_pk_export(
     )
 
     hid_to_member: dict[str, Member] = {}
-    for member, hid in candidates:
+    for (member, hid), entry in zip(candidates, plan.entries, strict=True):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -192,6 +212,9 @@ async def _process_pk_export(
             hid_to_member[hid] = resolution.member
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    for warning in plan.warnings():
+        append_event(job, level="warning", stage="members", message=warning)
 
     # --- Groups ----------------------------------------------------------
 
