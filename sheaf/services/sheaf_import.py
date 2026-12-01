@@ -128,12 +128,17 @@ from sheaf.services.import_content_dedup import (
     relationship_pair_key,
 )
 from sheaf.services.import_dedup import (
+    APP_SHEAF,
+    MAX_REFS_PER_RECORD,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
+    SourceRef,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import (
     rewrite_internal_avatar_url,
@@ -921,30 +926,113 @@ async def count_new_members_for_import(
     *,
     member_ids: list[str] | None = None,
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP,
+    own_ids: bool = True,
 ) -> int:
     """How many members `run_import` would CREATE for this payload.
 
-    Mirrors the member-section candidate-key construction inside
-    `run_import` (same name truncation, same match keys) without
-    building Member rows. The archive importer uses this to run the
-    tier member-cap check BEFORE it uploads any image blobs, so a
-    cap failure never leaves freshly-written storage objects behind
-    for the runner's rollback to orphan.
+    Runs the same match plan `run_import` does, over the same description
+    of each record (`_incoming_member`), without building Member rows. The
+    archive importer uses this to run the tier member-cap check BEFORE it
+    uploads any image blobs, so a cap failure never leaves freshly-written
+    storage objects behind for the runner's rollback to orphan.
     """
     export_members = data.get("members", [])
     if member_ids is not None:
         selected = set(member_ids)
         export_members = [m for m in export_members if m.get("id") in selected]
-    keys = [
-        (
-            blind_index((m_data.get("name") or "unnamed")[:100]),
-            _trunc(m_data.get("pluralkit_id"), 8),
-            bool(m_data.get("is_custom_front", False)),
+    file_system_id = _file_system_id(data)
+    incoming = [
+        _incoming_member(
+            m_data,
+            name_hash=blind_index((m_data.get("name") or "unnamed")[:100]),
+            is_custom_front=bool(m_data.get("is_custom_front", False)),
+            pluralkit_id=_trunc(m_data.get("pluralkit_id"), 8),
+            own_ids=own_ids,
+            file_system_id=file_system_id,
         )
         for m_data in export_members
     ]
-    index = await load_member_match_index(db, system.id)
-    return count_new_members(keys, index=index, strategy=conflict_strategy)
+    index = await load_member_match_index(db, system)
+    return plan_member_matches(
+        incoming, index=index, strategy=conflict_strategy
+    ).new_count
+
+
+def _file_system_id(data: dict) -> str | None:
+    """The id of the system an export was taken from, if it says."""
+    sys_data = data.get("system")
+    if not isinstance(sys_data, dict):
+        return None
+    value = sys_data.get("id")
+    return value if isinstance(value, str) else None
+
+
+def _incoming_member(
+    m_data: dict,
+    *,
+    name_hash: str,
+    is_custom_front: bool,
+    pluralkit_id: str | None,
+    own_ids: bool,
+    file_system_id: str | None,
+) -> IncomingMember:
+    """Describe one member record to the match planner.
+
+    A member in a Sheaf export is known by:
+
+    - its own id, which is the member's Sheaf id in the system the export
+      came from. Not so when the dict was translated from another app's
+      PluralPort file (`own_ids=False`), where `id` is only local to the
+      file.
+    - whatever `source_refs` it carries: the ids it had been imported
+      under, which a backup hands back so a restore keeps recognising the
+      member on later imports. A PluralPort chain arrives the same way.
+
+    A ref that is a Sheaf id, or that the export marks as an import
+    identity, names this record outright. The rest are what some app said
+    the record is called elsewhere, and count only when unambiguous.
+    """
+    refs: list[SourceRef | None] = []
+    cross_refs: list[SourceRef | None] = []
+    if own_ids:
+        refs.append(source_ref(APP_SHEAF, "members", m_data.get("id"), file_system_id))
+    raw_refs = m_data.get("source_refs")
+    # Twice the cap: enough that a few malformed entries cannot crowd out
+    # the usable ones, and still a bound on what a crafted file can make
+    # this loop do. `_usable_refs` applies the real cap.
+    for raw in (raw_refs if isinstance(raw_refs, list) else [])[
+        : MAX_REFS_PER_RECORD * 2
+    ]:
+        if not isinstance(raw, dict):
+            continue
+        recorded_at = _parse_iso(raw.get("created_at"))
+        if recorded_at is not None and recorded_at.tzinfo is None:
+            # A hand-edited file can drop the offset. The column is
+            # timezone-aware and the driver refuses a naive value outright,
+            # which would fail the whole import over one timestamp.
+            recorded_at = recorded_at.replace(tzinfo=UTC)
+        ref = source_ref(
+            raw.get("app"),
+            raw.get("collection"),
+            raw.get("id"),
+            raw.get("account"),
+            recorded_at=recorded_at,
+        )
+        if ref is None:
+            continue
+        if ref.app == APP_SHEAF or raw.get("origin") == "import":
+            refs.append(ref)
+        else:
+            cross_refs.append(ref)
+    old_id = m_data.get("id")
+    return IncomingMember.build(
+        key=old_id if isinstance(old_id, str) else None,
+        name_hash=name_hash,
+        is_custom_front=is_custom_front,
+        pluralkit_id=pluralkit_id,
+        refs=refs,
+        cross_refs=cross_refs,
+    )
 
 
 async def run_import(
@@ -967,8 +1055,14 @@ async def run_import(
     relationships: bool = True,
     image_key_map: dict[str, str] | None = None,
     used_image_keys: set[str] | None = None,
+    own_ids: bool = True,
 ) -> SheafImportResult:
     """Import Sheaf export data into the user's system.
+
+    `own_ids` says whether each member's `id` is its Sheaf id in the system
+    the export came from, which is what lets a restore recognise members
+    outright. The PluralPort path passes False: a dict translated from
+    another app's file keeps that file's local ids.
 
     `image_key_map` is the archive importer's old-key -> new-key map of
     re-uploaded image blobs: internal image references (avatars, markdown
@@ -1282,6 +1376,8 @@ async def run_import(
     # skip/update a pure re-import (e.g. restoring a backup over the same
     # roster) adds nothing and must not trip the cap.
     candidates: list[tuple[Member, str, set[str]]] = []
+    incoming: list[IncomingMember] = []
+    file_system_id = _file_system_id(data)
     for m_data in export_members:
         old_id = m_data.get("id", "")
         plaintext_name = clamp_str(
@@ -1382,14 +1478,20 @@ async def run_import(
             # in the second pass below once every member row exists.
         )
         candidates.append((member, old_id, member_used))
+        incoming.append(
+            _incoming_member(
+                m_data,
+                name_hash=member.name_hash,
+                is_custom_front=is_cf,
+                pluralkit_id=member.pluralkit_id,
+                own_ids=own_ids,
+                file_system_id=file_system_id,
+            )
+        )
 
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(m) for m, _, _ in candidates],
-        index=index,
-        strategy=conflict_strategy,
-    )
-    await enforce_import_member_cap(db, system, new_count)
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(incoming, index=index, strategy=conflict_strategy)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). Count the rows each enabled
     # section would create from the parsed payload - only sections the caller
@@ -1427,9 +1529,16 @@ async def run_import(
     # second-pass notify remap below leaves skipped members untouched.
     old_id_to_member: dict[str, Member] = {}
     written_old_ids: set[str] = set()
-    for member, old_id, member_used in candidates:
+    for (member, old_id, member_used), entry in zip(
+        candidates, plan.entries, strict=True
+    ):
         resolution = await resolve_member(
-            member, index=index, strategy=conflict_strategy, db=db, system=system
+            member,
+            entry=entry,
+            index=index,
+            strategy=conflict_strategy,
+            db=db,
+            system=system,
         )
         if resolution.privacy_held_member_id:
             result.members_privacy_skipped += 1
@@ -1450,6 +1559,8 @@ async def run_import(
         old_id_to_member[old_id] = resolution.member
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    warnings.extend(plan.warnings())
 
     # Second pass: notify_on_front_member_ids references other members by their
     # export id, which only fully resolve once every member exists. Remap old
@@ -2053,11 +2164,16 @@ async def run_import(
             ended_at = _parse_iso(f_data.get("ended_at"))
 
             # Check that at least one member was imported
-            front_member_ids = [
-                old_id_to_member[mid].id
-                for mid in f_data.get("member_ids", [])
-                if mid in old_id_to_member
-            ]
+            # Each member once: two ids in the file can resolve to one
+            # member (a repeated record, a member holding two refs), and
+            # front_members takes a member once per front.
+            front_member_ids = list(
+                dict.fromkeys(
+                    old_id_to_member[mid].id
+                    for mid in f_data.get("member_ids", [])
+                    if mid in old_id_to_member
+                )
+            )
             if not front_member_ids:
                 continue
 
@@ -2940,12 +3056,16 @@ def _str_list(val: object) -> list:
 def _resolve_ids(old_ids: object, mapping: dict) -> list:
     """Map a list of old export IDs to the new ORM objects that imported,
     dropping any that didn't (filtered out, or never present). Order is
-    preserved. Callers take .id off each object as str (JSONB) or UUID (ARRAY)."""
+    preserved, and an object appears once however many old ids resolved to
+    it. Callers take .id off each object as str (JSONB) or UUID (ARRAY)."""
     if not isinstance(old_ids, list):
         return []
     out = []
+    seen: set = set()
     for oid in old_ids:
         obj = mapping.get(oid)
-        if obj is not None:
-            out.append(obj)
+        if obj is None or obj.id in seen:
+            continue
+        seen.add(obj.id)
+        out.append(obj)
     return out

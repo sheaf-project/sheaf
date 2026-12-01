@@ -342,3 +342,52 @@ def test_import_strips_internal_image_refs(auth_client: httpx.Client):
     assert bodies, "expected the imported journal + note"
     for body in bodies:
         assert "/v1/files/" not in body, bodies
+
+
+# --- A member that was already here ----------------------------------------------
+
+
+def test_a_matched_member_gets_the_groups_tags_and_fields_too(
+    auth_client: httpx.Client,
+):
+    """A member matched to one that already existed (imported from another
+    app, or made by hand) is in the file's groups, carries its tags and has
+    its field values just as a new member would. These used to go only to
+    members the run created, while fronts and journals went to everyone."""
+    existing = auth_client.post("/v1/members", json={"name": "Member0"}).json()
+
+    job = _post_file(auth_client, _sample_data(with_avatar=False))
+    drive_import_runner()
+    final = wait_for_terminal(auth_client, job["id"])
+    assert final["status"] == "complete", final
+    assert final["counts"]["members_imported"] == 0, final["counts"]
+    assert final["counts"]["members_skipped"] == 1, final["counts"]
+
+    member_id = existing["id"]
+    tags = {t["name"] for t in auth_client.get(f"/v1/members/{member_id}/tags").json()}
+    assert {"cool", "protector"} <= tags, tags
+
+    root = next(g for g in auth_client.get("/v1/groups").json() if g["name"] == "Root system")
+    in_group = {m["id"] for m in auth_client.get(f"/v1/groups/{root['id']}/members").json()}
+    assert member_id in in_group
+
+    fields = {f["id"]: f["name"] for f in auth_client.get("/v1/fields").json()}
+    values = auth_client.get(f"/v1/members/{member_id}/fields").json()
+    assert {fields[v["field_id"]] for v in values} == {"Species", "Age"}, values
+
+
+def test_a_reimport_does_not_attach_anything_twice(auth_client: httpx.Client):
+    """The other half of attaching to matched members: the second run finds
+    every pair already there and inserts none of them again."""
+    data = _sample_data(with_avatar=False)
+    for _ in range(2):
+        job = _post_file(auth_client, data)
+        drive_import_runner()
+        final = wait_for_terminal(auth_client, job["id"])
+        assert final["status"] == "complete", final
+
+    member = next(m for m in auth_client.get("/v1/members").json() if m["name"] == "Member0")
+    tags = [t["name"] for t in auth_client.get(f"/v1/members/{member['id']}/tags").json()]
+    assert sorted(tags) == ["cool", "protector"]
+    values = auth_client.get(f"/v1/members/{member['id']}/fields").json()
+    assert len(values) == 2

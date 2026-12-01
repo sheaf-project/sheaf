@@ -74,17 +74,23 @@ from sheaf.services.custom_fields import encrypt_field_value
 from sheaf.services.import_content_dedup import (
     ContentMatchIndex,
     front_key,
+    load_field_value_guard,
     load_front_index,
     load_group_index,
+    load_group_member_guard,
+    load_member_tag_guard,
     normalize_front_interval,
 )
 from sheaf.services.import_dedup import (
+    APP_AMPERSAND,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
@@ -359,20 +365,28 @@ async def run_import(
         member_candidates.append((member, amp_m))
 
     # Member cap: count only rows this run would CREATE, before any write.
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(m) for m, _ in member_candidates],
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        [
+            IncomingMember.of(
+                member,
+                key=_coerce_str(amp_m.get("uuid")),
+                refs=[source_ref(APP_AMPERSAND, "members", amp_m.get("uuid"))],
+            )
+            for member, amp_m in member_candidates
+        ],
         index=index,
         strategy=options.conflict_strategy,
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Resolve dispositions and add created rows.
     amp_id_to_member: dict[str, Member] = {}
     created_member_ids: set[uuid.UUID] = set()
-    for member, amp_m in member_candidates:
+    for (member, amp_m), entry in zip(member_candidates, plan.entries, strict=True):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -397,6 +411,8 @@ async def run_import(
             amp_id_to_member[amp_id] = resolution.member
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    warnings.extend(plan.warnings())
 
     # Avatars: decode + store only for members we actually created, so a
     # deduped-skip doesn't leave an orphaned blob.
@@ -417,13 +433,13 @@ async def run_import(
     if options.groups:
         await _import_systems_as_groups(
             data, system, db, amp_id_to_member, amp_id_to_system,
-            created_member_ids, result, warnings, report, dedupe,
+            result, warnings, report, dedupe,
         )
 
     # --- Tags (+ member.role) --------------------------------------------
     if options.tags:
         result.tags_imported += await _import_tags(
-            data, system, db, amp_id_to_member, created_member_ids, warnings, report
+            data, system, db, amp_id_to_member, warnings, report
         )
 
     # --- Custom fields (+ member.age) ------------------------------------
@@ -433,7 +449,6 @@ async def run_import(
             system,
             db,
             amp_id_to_member,
-            created_member_ids,
             result,
             report,
             warnings,
@@ -493,7 +508,6 @@ async def _import_systems_as_groups(
     db: AsyncSession,
     amp_id_to_member: dict[str, Member],
     amp_id_to_system: dict[str, str],
-    created_member_ids: set[uuid.UUID],
     result: AmpersandImportResult,
     warnings: list[str],
     report: ClampReport,
@@ -563,9 +577,12 @@ async def _import_systems_as_groups(
             else:
                 unresolved_parents += 1
 
-    # Member -> group membership.
+    # Member -> group membership. Matched members join too, the same as in
+    # every other importer: a member that already existed (imported from
+    # another app, say) belongs to this group as much as a new one does. The
+    # guard is what keeps a re-import from inserting a pair twice.
     unknown_members = 0
-    seen_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    member_guard = await load_group_member_guard(db, system.id)
     for amp_mid, sys_ref in amp_id_to_system.items():
         member = amp_id_to_member.get(amp_mid)
         group = amp_sysid_to_group.get(sys_ref)
@@ -573,14 +590,8 @@ async def _import_systems_as_groups(
             if member is not None and group is None:
                 unknown_members += 1
             continue
-        # Only associate members created this run (a deduped-skip member is
-        # already grouped as it was on the prior import).
-        if member.id not in created_member_ids:
+        if not member_guard.add((group.id, member.id)):
             continue
-        pair = (group.id, member.id)
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
         await db.execute(
             group_members.insert().values(group_id=group.id, member_id=member.id)
         )
@@ -631,7 +642,6 @@ async def _import_tags(
     system: System,
     db: AsyncSession,
     amp_id_to_member: dict[str, Member],
-    created_member_ids: set[uuid.UUID],
     warnings: list[str],
     report: ClampReport,
 ) -> int:
@@ -671,12 +681,13 @@ async def _import_tags(
 
     await db.flush()
 
-    # Associate members with their tags + role.
-    seen: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    # Associate members with their tags + role. Matched members are tagged
+    # too; the guard keeps a re-import from inserting a pair twice.
+    tag_guard = await load_member_tag_guard(db, system.id)
     for amp_m in _coll(data, "members"):
         amp_mid = _coerce_str(amp_m.get("uuid"))
         member = amp_id_to_member.get(amp_mid) if amp_mid else None
-        if member is None or member.id not in created_member_ids:
+        if member is None:
             continue
         wanted: list[Tag] = []
         for tref in amp_m.get("tags", []):
@@ -688,10 +699,8 @@ async def _import_tags(
             wanted.append(_get_or_create(role.strip()))
         await db.flush()
         for tag in wanted:
-            pair = (tag.id, member.id)
-            if pair in seen:
+            if not tag_guard.add((tag.id, member.id)):
                 continue
-            seen.add(pair)
             await db.execute(
                 member_tags.insert().values(tag_id=tag.id, member_id=member.id)
             )
@@ -703,7 +712,6 @@ async def _import_custom_fields(
     system: System,
     db: AsyncSession,
     amp_id_to_member: dict[str, Member],
-    created_member_ids: set[uuid.UUID],
     result: AmpersandImportResult,
     report: ClampReport,
     warnings: list[str],
@@ -756,12 +764,14 @@ async def _import_custom_fields(
 
     # Values. member.customFields is {fieldUuid: value}; member.age is a
     # number. Both keyed to the (field, member) UNIQUE, so guard the pair.
-    seen: set[tuple[uuid.UUID, uuid.UUID]] = set()
+    # Loaded from the DB so a matched member gets the fields it has no value
+    # for yet, and keeps any value it already holds.
+    value_guard = await load_field_value_guard(db, system.id)
     oversized = 0
     for amp_m in _coll(data, "members"):
         amp_mid = _coerce_str(amp_m.get("uuid"))
         member = amp_id_to_member.get(amp_mid) if amp_mid else None
-        if member is None or member.id not in created_member_ids:
+        if member is None:
             continue
         pending: list[tuple[CustomFieldDefinition, str]] = []
         cf = amp_m.get("customFields")
@@ -776,10 +786,8 @@ async def _import_custom_fields(
         if age is not None and age_field is not None and not isinstance(age, bool):
             pending.append((age_field, str(age)))
         for field_def, value in pending:
-            pair = (field_def.id, member.id)
-            if pair in seen:
+            if not value_guard.add((field_def.id, member.id)):
                 continue
-            seen.add(pair)
             # Stored at full length whatever its size - an import is a restore,
             # so the cap the editor applies to new text does not get to edit
             # what somebody already had. Counted for the report instead.

@@ -122,12 +122,15 @@ from sheaf.services.import_content_dedup import (
     normalize_front_interval,
 )
 from sheaf.services.import_dedup import (
+    APP_PLURALSPACE,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_list, clamp_str
@@ -588,13 +591,22 @@ async def run_import(
         )
         candidates.append((member, ps_id, plaintext_name, is_cf))
 
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(m) for m, _, _, _ in candidates],
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        [
+            IncomingMember.of(
+                member,
+                key=ps_id,
+                # Members and custom fronts share one list (and one id
+                # space) in a PluralSpace export.
+                refs=[source_ref(APP_PLURALSPACE, "members", ps_id)],
+            )
+            for member, ps_id, _, _ in candidates
+        ],
         index=index,
         strategy=conflict_strategy,
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). Count the rows each enabled section
     # would create and hard-fail before writing if any blows its cap. Tags come
@@ -637,9 +649,15 @@ async def run_import(
     # sections (avatars, tags, groups, fronts) link correctly.
     ps_id_to_member: dict[str, Member] = {}
     member_name_to_member: dict[str, Member] = {}
-    for member, ps_id, plaintext_name, is_cf in candidates:
+    # Members matched under skip: their history attaches, their profile
+    # (the avatar pass below included) is left as it is.
+    left_as_is: set[uuid.UUID] = set()
+    for (member, ps_id, plaintext_name, is_cf), entry in zip(
+        candidates, plan.entries, strict=True
+    ):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=conflict_strategy,
             db=db,
@@ -660,6 +678,7 @@ async def run_import(
             result.members_updated += 1
         else:
             result.members_skipped += 1
+            left_as_is.add(resolution.member.id)
         ps_id_to_member[ps_id] = resolution.member
         member_name_to_member[plaintext_name] = resolution.member
 
@@ -668,6 +687,8 @@ async def run_import(
         return result
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    result.warnings.extend(plan.warnings())
 
     # --- Avatars ----
     if member_avatars:
@@ -677,7 +698,7 @@ async def run_import(
                 continue
             ps_id = _clean_str(m_data.get("id"))
             member = ps_id_to_member.get(ps_id) if ps_id else None
-            if member is None:
+            if member is None or member.id in left_as_is:
                 continue
 
             media_path = _clean_str(m_data.get("avatar_media_path"))

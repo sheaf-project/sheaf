@@ -133,12 +133,16 @@ from sheaf.services.import_content_dedup import (
     normalize_front_interval,
 )
 from sheaf.services.import_dedup import (
+    APP_PLURALKIT,
+    APP_PRISM,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
@@ -368,6 +372,10 @@ class _MemberHandle:
     member: Member
     plaintext_name: str
     source: dict = field(default_factory=dict)
+    # False when the record matched a member that was left as it is (the
+    # skip strategy). Its history still attaches; its profile, images
+    # included, is not this import's to change.
+    written: bool = True
 
 
 async def run_import(
@@ -489,13 +497,26 @@ async def run_import(
             member.created_at = created_at
         candidates.append((member, ps_id, plaintext_name, m))
 
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(c) for c, _, _, _ in candidates],
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        [
+            IncomingMember.of(
+                member,
+                key=ps_id,
+                # "headmates" is what Prism calls the collection in its own
+                # PluralPort source_refs, so both routes in agree.
+                refs=[source_ref(APP_PRISM, "headmates", ps_id)],
+                cross_refs=[
+                    source_ref(APP_PLURALKIT, "members", source.get("pluralkitId")),
+                    source_ref(APP_PLURALKIT, "members", source.get("pluralkitUuid")),
+                ],
+            )
+            for member, ps_id, _, source in candidates
+        ],
         index=index,
         strategy=conflict_strategy,
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). Count the rows each enabled Prism
     # section would create and hard-fail before writing if any blows its cap.
@@ -530,9 +551,12 @@ async def run_import(
     # Map PS id -> handle wrapping the resolved row (created / skipped /
     # updated) so every later section attributes to the right member.
     ps_id_to_handle: dict[str, _MemberHandle] = {}
-    for member, ps_id, plaintext_name, source in candidates:
+    for (member, ps_id, plaintext_name, source), entry in zip(
+        candidates, plan.entries, strict=True
+    ):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=conflict_strategy,
             db=db,
@@ -551,7 +575,10 @@ async def run_import(
         else:
             result.members_skipped += 1
         ps_id_to_handle[ps_id] = _MemberHandle(
-            member=resolution.member, plaintext_name=plaintext_name, source=source
+            member=resolution.member,
+            plaintext_name=plaintext_name,
+            source=source,
+            written=resolution.disposition != "skipped",
         )
 
     if not ps_id_to_handle:
@@ -559,6 +586,8 @@ async def run_import(
         return result
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    result.warnings.extend(plan.warnings())
 
     # Note: `roles_as_tags` is wired through the options for symmetry
     # with the PluralSpace importer, but Prism headmates don't carry
@@ -569,6 +598,10 @@ async def run_import(
         external_avatars_skipped = 0
         external_banners_skipped = 0
         for ps_id, handle in ps_id_to_handle.items():
+            if not handle.written:
+                # Matched an existing member under skip: their avatar and
+                # banner stay as they are, and nothing is uploaded for them.
+                continue
             src = handle.source
             subject = f"Headmate {ps_id!r}"
             inline_b64 = _clean_str(src.get("profilePhotoData"))

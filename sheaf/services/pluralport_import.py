@@ -298,6 +298,9 @@ def to_native(envelope: dict, assets: _AssetMap | None = None) -> dict:
                 "color": m.get("color"),
                 "birthday": _birthday_to_native(m.get("birthday")),
                 "pluralkit_id": _pluralkit_id(m.get("source_refs")),
+                "source_refs": _native_source_refs(
+                    m.get("source_refs"), ext.get("source_refs")
+                ),
                 "emoji": ext.get("emoji"),
                 "is_custom_front": bool(m.get("is_custom_front")),
                 # PluralPort `archived` is a bool; Sheaf stores a timestamp.
@@ -575,13 +578,71 @@ def _fronts_from_events(events: object) -> list[dict]:
     return fronts
 
 
+# The longest PluralKit short id the member column holds (see
+# import_limits.M_PLURALKIT_ID). A pluralkit ref whose `id` is longer is the
+# member's uuid standing in for a short id it did not have, and belongs in
+# the chain, not the column.
+_PK_SHORT_ID_MAX = 8
+
+
 def _pluralkit_id(source_refs: object) -> str | None:
     if not isinstance(source_refs, list):
         return None
     for ref in source_refs:
-        if isinstance(ref, dict) and ref.get("app") == "pluralkit" and ref.get("id"):
-            return ref["id"]
+        if not isinstance(ref, dict) or ref.get("app") != "pluralkit":
+            continue
+        ref_id = ref.get("id")
+        if isinstance(ref_id, str) and 0 < len(ref_id) <= _PK_SHORT_ID_MAX:
+            return ref_id
     return None
+
+
+# How many chain entries are read per record before the importer's own cap
+# (import_dedup.MAX_REFS_PER_RECORD) decides what is kept. A bound on what a
+# crafted file can make this loop do.
+_MAX_CHAIN_ENTRIES = 64
+
+
+def _native_source_refs(source_refs: object, sheaf_refs: object) -> list[dict]:
+    """A record's PluralPort `source_refs` chain, in the native export's
+    shape, so the importer can recognise the record by any id it has gone by.
+
+    `sheaf_refs` is `extensions.sheaf.source_refs`, which a Sheaf export
+    writes: the same refs with the detail a core SourceRef cannot hold (the
+    account, the origin, when it was recorded). Those go first, so where
+    both describe one id the fuller description is the one kept.
+
+    A SourceRef may carry a second identifier in `uuid` (PluralKit's stable
+    id next to its short one). That becomes an entry of its own: either
+    names the record.
+    """
+    out: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(entry: dict) -> None:
+        key = (entry.get("app"), entry.get("collection"), entry.get("id"))
+        try:
+            if key in seen:
+                return
+            seen.add(key)
+        except TypeError:
+            # An unhashable value where an id should be. Not a ref.
+            return
+        out.append(entry)
+
+    if isinstance(sheaf_refs, list):
+        for ref in sheaf_refs[:_MAX_CHAIN_ENTRIES]:
+            if isinstance(ref, dict):
+                add(ref)
+    if isinstance(source_refs, list):
+        for ref in source_refs[:_MAX_CHAIN_ENTRIES]:
+            if not isinstance(ref, dict):
+                continue
+            app, collection = ref.get("app"), ref.get("collection")
+            for value in (ref.get("id"), ref.get("uuid")):
+                if value is not None:
+                    add({"app": app, "collection": collection, "id": value})
+    return out
 
 
 def _group_index(memberships: object) -> dict[str, list[str]]:

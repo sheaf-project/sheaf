@@ -45,6 +45,7 @@ from sheaf.models.front import Front
 from sheaf.models.group import Group
 from sheaf.models.journal_entry import JournalEntry
 from sheaf.models.member import Member
+from sheaf.models.member_source_ref import MemberSourceRef
 from sheaf.models.message import Message
 from sheaf.models.notification_channel import NotificationChannel
 from sheaf.models.notification_channel_group_rule import NotificationChannelGroupRule
@@ -291,6 +292,32 @@ CLASSIFICATION: dict[type, dict] = {
             ),
             "pending_privacy": _MEMBER_RAISE_STAGING,
             "privacy_activates_at": _MEMBER_RAISE_STAGING,
+        },
+    },
+    # The ids a member is known by in the apps it was imported from. Nested
+    # under the member as `source_refs`, so a restore keeps recognising the
+    # member on later imports from those apps.
+    MemberSourceRef: {
+        "exported": {
+            "app", "collection", "source_id", "account", "origin", "created_at",
+        },
+        "excluded": {
+            "id": _SURROGATE_PK,
+            "system_id": _TENANT_FK,
+            "member_id": "parent member FK, implied by export nesting",
+            "ref_hash": (
+                "derived keyed hash of (app, collection, source_id), recomputed "
+                "on import under the receiving instance's key"
+            ),
+            "account_hash": (
+                "derived keyed hash of (app, account), recomputed on import "
+                "under the receiving instance's key"
+            ),
+            "import_job_id": (
+                "which import job on this instance recorded the ref; job rows "
+                "are purged after their retention window and mean nothing "
+                "elsewhere, so a restored ref is stamped with the restoring job"
+            ),
         },
     },
     Front: {

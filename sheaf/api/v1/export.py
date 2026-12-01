@@ -34,6 +34,8 @@ from sheaf.database import get_db
 from sheaf.encrypted_fields import (
     front_custom_status_aad,
     member_note_aad,
+    member_source_ref_account_aad,
+    member_source_ref_source_id_aad,
     message_body_aad,
     poll_description_aad,
     poll_option_text_aad,
@@ -52,6 +54,7 @@ from sheaf.models.front import Front
 from sheaf.models.group import Group
 from sheaf.models.journal_entry import JournalEntry
 from sheaf.models.member import Member
+from sheaf.models.member_source_ref import MemberSourceRef
 from sheaf.models.notification_channel import NotificationChannel
 from sheaf.models.relationship import (
     GroupRelationship,
@@ -485,6 +488,35 @@ async def export_all(
     )
     group_relationships = list(group_rels_result.scalars().all())
 
+    # The ids each member is known by in the apps it was imported from,
+    # nested under the member below. Exported so a restore, or another app
+    # reading the PluralPort form, can still recognise the member by them.
+    source_refs_result = await db.execute(
+        select(MemberSourceRef)
+        .where(MemberSourceRef.system_id == system.id)
+        .order_by(MemberSourceRef.created_at, MemberSourceRef.id)
+    )
+    source_refs_by_member: dict[uuid.UUID, list[dict]] = {}
+    for ref in source_refs_result.scalars().all():
+        source_id = _safe_decrypt(
+            ref.source_id, member_source_ref_source_id_aad(ref.id)
+        )
+        if source_id is None:
+            # An id that cannot be read back identifies nothing.
+            continue
+        source_refs_by_member.setdefault(ref.member_id, []).append(
+            {
+                "app": ref.app,
+                "collection": ref.collection,
+                "id": source_id,
+                "account": _safe_decrypt(
+                    ref.account, member_source_ref_account_aad(ref.id)
+                ),
+                "origin": ref.origin,
+                "created_at": ref.created_at.isoformat(),
+            }
+        )
+
     native = {
         "version": "2",
         "system": _system_dict(system),
@@ -500,6 +532,7 @@ async def export_all(
                 "color": m.color,
                 "birthday": m.birthday,
                 "pluralkit_id": m.pluralkit_id,
+                "source_refs": source_refs_by_member.get(m.id, []),
                 "emoji": m.emoji,
                 "is_custom_front": m.is_custom_front,
                 "privacy": m.privacy.value,

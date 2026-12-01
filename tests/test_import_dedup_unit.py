@@ -1,11 +1,11 @@
-"""Unit tests for the shared member-dedup logic.
+"""Unit tests for the shared member-matching logic.
 
 No docker stack: every test constructs detached Member objects and
 drives `import_dedup` directly, with a stub session standing in for the
-one query the privacy gate makes. Covers the bits that are easy to get
-subtly wrong - pk-id-before-name-hash matching, the is_custom_front
-scoping of the name-hash index, the update field policy, the privacy
-raise gate, intra-batch dedup, and the cap-sizing count.
+one query the privacy gate makes. Covers the match rules one case at a
+time (identity, cross-reference, name, and everything the planner must
+refuse to guess), the refs a run records, the update field policy, and
+the privacy raise gate.
 """
 
 from __future__ import annotations
@@ -14,15 +14,33 @@ import uuid
 from types import SimpleNamespace
 
 from sheaf.crypto import decrypt, encrypt
-from sheaf.encrypted_fields import member_name_aad
+from sheaf.encrypted_fields import member_name_aad, member_source_ref_source_id_aad
 from sheaf.models.member import Member
+from sheaf.models.member_source_ref import MemberSourceRef
 from sheaf.models.system import PrivacyLevel
 from sheaf.services.import_dedup import (
+    APP_PLURALKIT,
+    APP_SHEAF,
+    APP_SIMPLY_PLURAL,
+    APP_TUPPERBOX,
+    EVIDENCE_CROSS_REFERENCE,
+    EVIDENCE_IDENTITY,
+    EVIDENCE_NAME,
+    EVIDENCE_NONE,
+    MAX_REFS_PER_RECORD,
+    REASON_NAME_SHARED_IN_FILE,
+    REASON_NAME_SHARED_IN_SYSTEM,
+    REASON_REPEATED_ID,
+    REASON_SAME_ID_OTHER_ACCOUNT,
     ImportConflictStrategy,
+    IncomingMember,
+    MatchPlan,
     MemberMatchIndex,
-    candidate_key,
-    count_new_members,
+    SourceRef,
+    plan_member_matches,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 
 
@@ -94,56 +112,537 @@ class _StubSession:
         self.refreshes += 1
 
 
-# --- MemberMatchIndex.find -------------------------------------------------
+def _sp(source_id: str, account: str = "acct-1") -> SourceRef:
+    ref = source_ref(APP_SIMPLY_PLURAL, "members", source_id, account)
+    assert ref is not None
+    return ref
 
 
-def test_find_prefers_pk_id_over_name_hash():
-    existing = _m("hashA", pk_id="abcd")
+def _index(*members: Member, held=(), pending_delete=()) -> MemberMatchIndex:
+    """An index over `members`. `held` is (member, ref, origin) triples for
+    refs already recorded."""
     idx = MemberMatchIndex()
-    idx.register(existing)
-    # Different name hash, same pk id -> still a match (pk id wins).
-    assert (
-        idx.find(name_hash="hashZ", pluralkit_id="abcd", is_custom_front=False)
-        is existing
+    for member in members:
+        idx.add_member(member)
+    for member, ref, origin in held:
+        idx.add_ref(
+            member,
+            app=ref.app,
+            collection=ref.collection,
+            ref_hash=ref.ref_hash,
+            account_hash=ref.account_hash,
+            origin=origin,
+        )
+    idx.pending_delete = {m.id for m in pending_delete}
+    return idx
+
+
+def _inc(candidate: Member, *, refs=(), cross_refs=(), key="k") -> IncomingMember:
+    return IncomingMember.of(candidate, key=key, refs=refs, cross_refs=cross_refs)
+
+
+def _plan(
+    incoming: list[IncomingMember],
+    idx: MemberMatchIndex,
+    strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP,
+) -> MatchPlan:
+    return plan_member_matches(incoming, index=idx, strategy=strategy)
+
+
+async def _resolve(candidate, idx, strategy, *, db, system, refs=(), cross_refs=()):
+    """Plan and apply a single record, the way an importer does for many."""
+    plan = _plan([_inc(candidate, refs=refs, cross_refs=cross_refs)], idx, strategy)
+    return await resolve_member(
+        candidate,
+        entry=plan.entries[0],
+        index=idx,
+        strategy=strategy,
+        db=db,
+        system=system,
     )
 
 
-def test_find_name_hash_scoped_by_is_custom_front():
-    member = _m("shared", is_cf=False)
-    idx = MemberMatchIndex()
-    idx.register(member)
-    # A custom front sharing the name must NOT match the regular member,
-    # else update would flip is_custom_front and corrupt the member.
-    assert idx.find(name_hash="shared", is_custom_front=True) is None
-    assert idx.find(name_hash="shared", is_custom_front=False) is member
+# --- source_ref ------------------------------------------------------------
 
 
-def test_find_missing_returns_none():
-    idx = MemberMatchIndex()
-    assert idx.find(name_hash="nope", is_custom_front=False) is None
+def test_source_ref_needs_an_app_a_collection_and_an_id():
+    assert source_ref(APP_PLURALKIT, "members", None) is None
+    assert source_ref(APP_PLURALKIT, "members", "   ") is None
+    assert source_ref("", "members", "abcde") is None
+    assert source_ref(APP_PLURALKIT, "", "abcde") is None
 
 
-def test_register_is_first_wins():
-    first = _m("dup", pk_id="zz")
-    second = _m("dup", pk_id="zz")
-    idx = MemberMatchIndex()
-    idx.register(first)
-    idx.register(second)
-    assert idx.find(name_hash="dup", is_custom_front=False) is first
-    assert idx.find(name_hash="x", pluralkit_id="zz", is_custom_front=False) is first
+def test_source_ref_takes_ints_and_refuses_everything_else():
+    ref = source_ref(APP_TUPPERBOX, "tuppers", 200001)
+    assert ref is not None and ref.source_id == "200001"
+    # bool is an int in Python; True must not become the id "True".
+    assert source_ref(APP_TUPPERBOX, "tuppers", True) is None
+    assert source_ref(APP_TUPPERBOX, "tuppers", 1.5) is None
+    assert source_ref(APP_TUPPERBOX, "tuppers", ["1"]) is None
+
+
+def test_source_ref_refuses_an_overlong_id_instead_of_shortening_it():
+    """A truncated id is a different id: two long ids sharing a prefix would
+    then pass for each other."""
+    assert source_ref(APP_PLURALKIT, "members", "x" * 128) is not None
+    assert source_ref(APP_PLURALKIT, "members", "x" * 129) is None
+    assert source_ref(APP_PLURALKIT, "members", "abcde", "a" * 129) is None
+    assert source_ref("a" * 33, "members", "abcde") is None
+
+
+def test_source_ref_hash_is_exact_about_the_id_and_loose_about_app_case():
+    a = source_ref("PluralKit", "members", "abcde")
+    b = source_ref(APP_PLURALKIT, "members", "abcde")
+    c = source_ref(APP_PLURALKIT, "members", "ABCDE")
+    assert a == b and a.ref_hash == b.ref_hash
+    assert c.ref_hash != b.ref_hash
+    # The collection is part of what the id means.
+    assert source_ref(APP_PLURALKIT, "groups", "abcde").ref_hash != b.ref_hash
+
+
+def test_account_is_part_of_the_key_and_empty_when_unstated():
+    plain = source_ref(APP_SIMPLY_PLURAL, "members", "m1")
+    one = source_ref(APP_SIMPLY_PLURAL, "members", "m1", "acct-1")
+    two = source_ref(APP_SIMPLY_PLURAL, "members", "m1", "acct-2")
+    assert plain.account_hash == ""
+    assert one.ref_hash == two.ref_hash == plain.ref_hash
+    assert len({plain.key, one.key, two.key}) == 3
+
+
+def test_incoming_member_caps_and_dedupes_its_refs():
+    refs = [_sp(f"m{i}") for i in range(MAX_REFS_PER_RECORD + 5)]
+    inc = _inc(_m("x"), refs=[None, refs[0], refs[0], *refs])
+    assert len(inc.refs) == MAX_REFS_PER_RECORD
+    assert inc.refs[0] == refs[0] and inc.refs[1] == refs[1]
+
+
+# --- the plan: names ---------------------------------------------------------
+
+
+def test_everything_is_new_in_an_empty_system():
+    plan = _plan([_inc(_m("a")), _inc(_m("b"))], _index())
+    assert [e.target for e in plan.entries] == [None, None]
+    assert [e.evidence for e in plan.entries] == [EVIDENCE_NONE, EVIDENCE_NONE]
+    assert plan.new_count == 2
+    assert plan.warnings() == []
+
+
+def test_a_name_unique_on_both_sides_links():
+    existing = _m("alex")
+    plan = _plan([_inc(_m("alex")), _inc(_m("river"))], _index(existing))
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_NAME
+    assert plan.entries[1].target is None
+    assert plan.new_count == 1
+
+
+def test_two_records_in_one_file_never_match_each_other():
+    """The file says they are two members. This is the case that used to
+    collapse: the first was created, went into the name index, and the second
+    landed on it."""
+    plan = _plan([_inc(_m("alex")), _inc(_m("alex"))], _index())
+    assert [e.target for e in plan.entries] == [None, None]
+    assert plan.new_count == 2
+    # Nothing to decide either: no member exists that either could have been.
+    assert not any(e.needs_decision for e in plan.entries)
+
+
+def test_a_name_shared_in_the_file_is_not_guessed_at():
+    existing = _m("alex")
+    plan = _plan([_inc(_m("alex")), _inc(_m("alex"))], _index(existing))
+    for entry in plan.entries:
+        assert entry.target is None
+        assert entry.needs_decision
+        assert entry.reason == REASON_NAME_SHARED_IN_FILE
+        assert entry.candidates == (existing.id,)
+    assert plan.new_count == 2
+
+
+def test_a_name_shared_in_the_system_is_not_guessed_at():
+    first, second = _m("alex"), _m("alex")
+    plan = _plan([_inc(_m("alex"))], _index(first, second))
+    entry = plan.entries[0]
+    assert entry.target is None
+    assert entry.needs_decision
+    assert entry.reason == REASON_NAME_SHARED_IN_SYSTEM
+    assert entry.candidates == (first.id, second.id)
+
+
+def test_member_and_custom_front_sharing_a_name_do_not_match():
+    """Else update would overwrite one kind of row with the other."""
+    member = _m("asleep", is_cf=False)
+    plan = _plan([_inc(_m("asleep", is_cf=True))], _index(member))
+    assert plan.entries[0].target is None
+    assert not plan.entries[0].needs_decision
+
+
+def test_create_strategy_plans_everything_as_new():
+    existing = _m("alex")
+    ref = _sp("m1")
+    idx = _index(existing, held=[(existing, ref, "import")])
+    plan = _plan(
+        [_inc(_m("alex"), refs=[ref])], idx, ImportConflictStrategy.CREATE
+    )
+    assert plan.entries[0].target is None
+    assert plan.new_count == 1
+
+
+# --- the plan: identity ------------------------------------------------------
+
+
+def test_a_remembered_id_links_whatever_the_name_is_now():
+    existing = _m("renamed-since")
+    ref = _sp("m1")
+    plan = _plan(
+        [_inc(_m("original-name"), refs=[ref])],
+        _index(existing, held=[(existing, ref, "import")]),
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_IDENTITY
+    assert plan.new_count == 0
+
+
+def test_identity_pins_one_of_two_same_named_and_the_name_settles_the_other():
+    """Two Alexes in the file, two in the system, one already known by id.
+    What is left is one record and one member, which is not ambiguous."""
+    known, legacy = _m("alex"), _m("alex")
+    a1, a2 = _sp("a1"), _sp("a2")
+    plan = _plan(
+        [_inc(_m("alex"), refs=[a1]), _inc(_m("alex"), refs=[a2])],
+        _index(known, legacy, held=[(known, a1, "import")]),
+    )
+    assert plan.entries[0].target is known
+    assert plan.entries[0].evidence == EVIDENCE_IDENTITY
+    assert plan.entries[1].target is legacy
+    assert plan.entries[1].evidence == EVIDENCE_NAME
+
+
+def test_a_different_id_from_the_same_account_is_a_different_member():
+    """Same name, but the member already holds another id from this very
+    account. The source is saying they are two records, so no name match -
+    and nothing to ask about either."""
+    existing = _m("alex")
+    plan = _plan(
+        [_inc(_m("alex"), refs=[_sp("a2")])],
+        _index(existing, held=[(existing, _sp("a1"), "import")]),
+    )
+    assert plan.entries[0].target is None
+    assert not plan.entries[0].needs_decision
+
+
+def test_an_id_from_another_account_does_not_block_a_name_match():
+    """Two accounts of one app can both hold the same member under different
+    ids. Nothing contradicts the name there."""
+    existing = _m("alex")
+    plan = _plan(
+        [_inc(_m("alex"), refs=[_sp("b9", account="acct-2")])],
+        _index(existing, held=[(existing, _sp("a1", account="acct-1"), "import")]),
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_NAME
+
+
+def test_the_same_id_under_another_account_needs_a_decision():
+    """A copied account. The shared id proves common ancestry, not that the
+    two are still one member, so it is flagged rather than linked - and the
+    name is not allowed to settle it behind the owner's back either."""
+    existing = _m("alex")
+    plan = _plan(
+        [_inc(_m("alex"), refs=[_sp("a1", account="acct-2")])],
+        _index(existing, held=[(existing, _sp("a1", account="acct-1"), "import")]),
+    )
+    entry = plan.entries[0]
+    assert entry.target is None
+    assert entry.needs_decision
+    assert entry.reason == REASON_SAME_ID_OTHER_ACCOUNT
+    assert entry.candidates == (existing.id,)
+
+
+def test_an_unstated_account_matches_a_stated_one():
+    existing = _m("x")
+    stated = _sp("a1", account="acct-1")
+    unstated = source_ref(APP_SIMPLY_PLURAL, "members", "a1")
+    assert _plan(
+        [_inc(_m("y"), refs=[unstated])],
+        _index(existing, held=[(existing, stated, "import")]),
+    ).entries[0].target is existing
+    assert _plan(
+        [_inc(_m("y"), refs=[stated])],
+        _index(existing, held=[(existing, unstated, "import")]),
+    ).entries[0].target is existing
+
+
+def test_a_members_own_sheaf_id_identifies_it_without_a_stored_ref():
+    existing = _m("renamed")
+    own = source_ref(APP_SHEAF, "members", str(existing.id), "some-system")
+    plan = _plan([_inc(_m("old-name"), refs=[own])], _index(existing))
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_IDENTITY
+
+
+def test_a_repeated_id_in_one_file_is_the_same_record_again():
+    ref = _sp("m1")
+    plan = _plan([_inc(_m("alex"), refs=[ref]), _inc(_m("alex"), refs=[ref])], _index())
+    first, second = plan.entries
+    assert first.target is None and first.repeats is None
+    assert second.repeats is first
+    assert second.reason == REASON_REPEATED_ID
+    assert plan.new_count == 1
+
+
+def test_a_bare_number_id_only_counts_with_the_name():
+    """Tupperbox ids are plain integers and the export names no account."""
+    existing = _m("pip")
+    ref = source_ref(APP_TUPPERBOX, "tuppers", 7)
+    idx = _index(existing, held=[(existing, ref, "import")])
+    assert _plan([_inc(_m("pip"), refs=[ref])], idx).entries[0].target is existing
+    renamed = _plan([_inc(_m("someone-else"), refs=[ref])], idx).entries[0]
+    assert renamed.target is None
+    assert not renamed.needs_decision
+
+
+def test_a_bare_number_id_does_not_rule_out_a_name_match():
+    """Holding tupper 7 says nothing about whether tupper 9 with the same
+    name, quite possibly from another account, is this member."""
+    existing = _m("pip")
+    idx = _index(
+        existing, held=[(existing, source_ref(APP_TUPPERBOX, "tuppers", 7), "import")]
+    )
+    entry = _plan(
+        [_inc(_m("pip"), refs=[source_ref(APP_TUPPERBOX, "tuppers", 9)])], idx
+    ).entries[0]
+    assert entry.target is existing
+    assert entry.evidence == EVIDENCE_NAME
+
+
+# --- the plan: cross-references ----------------------------------------------
+
+
+def test_a_pluralkit_id_on_the_member_links_a_record_carrying_it():
+    """The legacy path: a roster imported before refs existed has only the
+    pluralkit_id column. Same id, different name, still the same member."""
+    existing = _m("old name", pk_id="abcde")
+    plan = _plan([_inc(_m("new name", pk_id="abcde"))], _index(existing))
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_CROSS_REFERENCE
+
+
+def test_another_apps_claim_about_a_pluralkit_id_links_too():
+    """SimplyPlural's pkId against a member PluralKit was imported into."""
+    existing = _m("ren", pk_id="abcde")
+    pk = source_ref(APP_PLURALKIT, "members", "abcde")
+    plan = _plan(
+        [_inc(_m("ren (sp)"), refs=[_sp("m1")], cross_refs=[pk])], _index(existing)
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[0].evidence == EVIDENCE_CROSS_REFERENCE
+
+
+def test_a_cross_reference_two_records_carry_settles_neither():
+    existing = _m("ren", pk_id="abcde")
+    plan = _plan(
+        [_inc(_m("one", pk_id="abcde")), _inc(_m("two", pk_id="abcde"))],
+        _index(existing),
+    )
+    assert [e.target for e in plan.entries] == [None, None]
+
+
+def test_a_cross_reference_two_members_hold_settles_nothing():
+    first, second = _m("a", pk_id="abcde"), _m("b", pk_id="abcde")
+    plan = _plan([_inc(_m("c", pk_id="abcde"))], _index(first, second))
+    assert plan.entries[0].target is None
+
+
+def test_a_different_pluralkit_id_rules_out_the_name():
+    """Same name, but the member is PluralKit `abcde` and the record says it
+    is `fghij`."""
+    existing = _m("alice", pk_id="abcde")
+    plan = _plan([_inc(_m("alice", pk_id="fghij"))], _index(existing))
+    assert plan.entries[0].target is None
+    assert not plan.entries[0].needs_decision
+
+
+def test_a_member_claimed_by_one_record_is_not_guessed_for_another():
+    existing = _m("alice", pk_id="abcde")
+    plan = _plan(
+        [_inc(_m("renamed", pk_id="abcde")), _inc(_m("alice"))], _index(existing)
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[1].target is None
+    assert not plan.entries[1].needs_decision
+
+
+# --- the plan: members on their way out ---------------------------------------
+
+
+def test_a_member_pending_deletion_is_not_matched_by_name_or_cross_reference():
+    doomed = _m("alex", pk_id="abcde")
+    idx = _index(doomed, pending_delete=[doomed])
+    assert _plan([_inc(_m("alex"))], idx).entries[0].target is None
+    assert _plan([_inc(_m("zed", pk_id="abcde"))], idx).entries[0].target is None
+
+
+def test_a_member_pending_deletion_is_still_itself_by_id():
+    """A guess must not hand history to a member about to go. An id is not a
+    guess: the record IS that member, and a new copy would only hide that."""
+    doomed = _m("alex")
+    ref = _sp("m1")
+    idx = _index(doomed, held=[(doomed, ref, "import")], pending_delete=[doomed])
+    assert _plan([_inc(_m("alex"), refs=[ref])], idx).entries[0].target is doomed
+
+
+# --- what the plan says afterwards --------------------------------------------
+
+
+def test_warnings_name_members_by_id_never_by_name():
+    existing = _m("alex-the-secret-name")
+    first, second = _m("alex-the-secret-name"), _m("alex-the-secret-name")
+    plan = _plan([_inc(first), _inc(second)], _index(existing))
+    plan.entries[0].resolved = first
+    plan.entries[1].resolved = second
+    (line,) = plan.warnings()
+    assert str(first.id) in line and str(second.id) in line
+    assert "2 imported member(s)" in line
+    assert "alex-the-secret-name" not in line
+
+
+def test_a_clean_plan_has_nothing_to_say():
+    existing = _m("alex")
+    plan = _plan([_inc(_m("alex"))], _index(existing))
+    plan.entries[0].resolved = existing
+    assert plan.warnings() == []
+
+
+# --- record_source_refs -------------------------------------------------------
+
+
+class _Collector:
+    def __init__(self):
+        self.added: list = []
+
+    def add(self, obj) -> None:
+        self.added.append(obj)
+
+
+def _record(plan, idx, system) -> list[MemberSourceRef]:
+    db = _Collector()
+    count = record_source_refs(db, system, plan, index=idx)
+    assert count == len(db.added)
+    return db.added
+
+
+def test_a_created_member_gets_its_ids_recorded():
+    system = _system(safeguarded=False)
+    idx = _index()
+    candidate = _m("ren")
+    own, pk = _sp("m1"), source_ref(APP_PLURALKIT, "members", "abcde")
+    plan = _plan([_inc(candidate, refs=[own], cross_refs=[pk])], idx)
+    plan.entries[0].resolved = candidate
+
+    rows = _record(plan, idx, system)
+    assert {(r.app, r.origin) for r in rows} == {
+        (APP_SIMPLY_PLURAL, "import"),
+        (APP_PLURALKIT, "carried"),
+    }
+    sp_row = next(r for r in rows if r.app == APP_SIMPLY_PLURAL)
+    assert sp_row.member_id == candidate.id
+    assert sp_row.system_id == system.id
+    assert sp_row.ref_hash == own.ref_hash
+    assert sp_row.account_hash == own.account_hash
+    # Stored encrypted, bound to the row: neither the id nor the account is
+    # readable in the table.
+    assert sp_row.source_id != "m1"
+    assert (
+        decrypt(sp_row.source_id, aad=member_source_ref_source_id_aad(sp_row.id))
+        == "m1"
+    )
+    assert sp_row.account not in (None, "acct-1")
+    pk_row = next(r for r in rows if r.app == APP_PLURALKIT)
+    assert pk_row.account is None and pk_row.account_hash == ""
+
+
+def test_a_name_match_is_an_identity_match_next_time():
+    """Why a legacy roster converges: the link made by name records the id,
+    and the next import finds the member by it even after a rename."""
+    system = _system(safeguarded=False)
+    existing = _m("alex")
+    idx = _index(existing)
+    ref = _sp("m1")
+    plan = _plan([_inc(_m("alex"), refs=[ref])], idx)
+    assert plan.entries[0].evidence == EVIDENCE_NAME
+    plan.entries[0].resolved = existing
+    assert len(_record(plan, idx, system)) == 1
+
+    again = _plan([_inc(_m("a new name entirely"), refs=[ref])], idx)
+    assert again.entries[0].target is existing
+    assert again.entries[0].evidence == EVIDENCE_IDENTITY
+
+
+def test_recording_twice_adds_nothing():
+    system = _system(safeguarded=False)
+    existing = _m("alex")
+    ref = _sp("m1")
+    idx = _index(existing, held=[(existing, ref, "import")])
+    plan = _plan([_inc(_m("alex"), refs=[ref])], idx)
+    plan.entries[0].resolved = existing
+    assert _record(plan, idx, system) == []
+
+
+def test_an_id_someone_already_holds_stays_with_them():
+    """`create` makes a second copy of a member; the original keeps the id,
+    so the next import still has exactly one member to find by it."""
+    system = _system(safeguarded=False)
+    original = _m("alex")
+    ref = _sp("m1")
+    idx = _index(original, held=[(original, ref, "import")])
+    copy = _m("alex")
+    plan = _plan([_inc(copy, refs=[ref])], idx, ImportConflictStrategy.CREATE)
+    plan.entries[0].resolved = copy
+    assert _record(plan, idx, system) == []
+
+
+def test_a_repeated_record_is_not_recorded_twice():
+    system = _system(safeguarded=False)
+    idx = _index()
+    first, second = _m("alex"), _m("alex")
+    ref = _sp("m1")
+    plan = _plan([_inc(first, refs=[ref]), _inc(second, refs=[ref])], idx)
+    plan.entries[0].resolved = first
+    plan.entries[1].resolved = first
+    assert len(_record(plan, idx, system)) == 1
+
+
+def test_a_members_own_sheaf_id_is_never_stored():
+    system = _system(safeguarded=False)
+    existing = _m("alex")
+    idx = _index(existing)
+    own = source_ref(APP_SHEAF, "members", str(existing.id), "this-system")
+    plan = _plan([_inc(_m("alex"), refs=[own])], idx)
+    plan.entries[0].resolved = existing
+    assert _record(plan, idx, system) == []
+
+
+def test_the_pluralkit_column_is_matched_on_but_not_recorded():
+    """The column is where that id is kept, and the owner can edit it. A
+    recorded copy would outlive the edit and keep matching the old id."""
+    system = _system(safeguarded=False)
+    idx = _index()
+    candidate = _m("ren", pk_id="abcde")
+    plan = _plan([_inc(candidate)], idx)
+    plan.entries[0].resolved = candidate
+    assert _record(plan, idx, system) == []
 
 
 # --- resolve_member --------------------------------------------------------
 
 
 async def test_create_strategy_always_creates_even_on_match():
-    idx = MemberMatchIndex()
-    idx.register(_m("dup"))
+    idx = _index(_m("dup"))
     cand = _m("dup")
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=idx,
-        strategy=ImportConflictStrategy.CREATE,
+        idx,
+        ImportConflictStrategy.CREATE,
         db=_StubSession(),
         system=_system(safeguarded=True),
     )
@@ -153,13 +652,11 @@ async def test_create_strategy_always_creates_even_on_match():
 
 async def test_skip_returns_existing_untouched():
     existing = _m("dup", display_name="keep")
-    idx = MemberMatchIndex()
-    idx.register(existing)
     cand = _m("dup", display_name="ignored")
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=idx,
-        strategy=ImportConflictStrategy.SKIP,
+        _index(existing),
+        ImportConflictStrategy.SKIP,
         db=_StubSession(),
         system=_system(safeguarded=True),
     )
@@ -170,13 +667,11 @@ async def test_skip_returns_existing_untouched():
 
 async def test_update_overwrites_set_fields_preserves_unset():
     existing = _m("dup", display_name="old", pronouns="they/them", emoji=None)
-    idx = MemberMatchIndex()
-    idx.register(existing)
     cand = _m("dup", display_name="new", pronouns=None, emoji="star")
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=idx,
-        strategy=ImportConflictStrategy.UPDATE,
+        _index(existing),
+        ImportConflictStrategy.UPDATE,
         db=_StubSession(),
         system=_system(safeguarded=True),
     )
@@ -193,12 +688,10 @@ async def test_update_overwrites_set_fields_preserves_unset():
 async def test_update_leaves_privacy_alone_when_candidate_has_none():
     """Formats with no privacy model must not null out the existing setting."""
     existing = _m("dup", privacy=PrivacyLevel.PUBLIC)
-    idx = MemberMatchIndex()
-    idx.register(existing)
-    res = await resolve_member(
+    res = await _resolve(
         _m("dup"),
-        index=idx,
-        strategy=ImportConflictStrategy.UPDATE,
+        _index(existing),
+        ImportConflictStrategy.UPDATE,
         db=_StubSession(),
         system=_system(safeguarded=True),
     )
@@ -206,49 +699,63 @@ async def test_update_leaves_privacy_alone_when_candidate_has_none():
     assert existing.privacy == PrivacyLevel.PUBLIC
 
 
-async def test_no_match_creates_and_registers_for_intra_batch():
-    idx = MemberMatchIndex()
+async def test_resolving_records_where_the_record_ended_up():
+    """`record_source_refs` and the report both read it off the entry."""
+    existing = _m("dup")
+    idx = _index(existing)
+    plan = _plan([_inc(_m("dup")), _inc(_m("fresh"))], idx)
     db, system = _StubSession(), _system(safeguarded=True)
-    first = _m("dup")
+    fresh = _m("fresh")
+    await resolve_member(
+        _m("dup"),
+        entry=plan.entries[0],
+        index=idx,
+        strategy=ImportConflictStrategy.SKIP,
+        db=db,
+        system=system,
+    )
+    await resolve_member(
+        fresh,
+        entry=plan.entries[1],
+        index=idx,
+        strategy=ImportConflictStrategy.SKIP,
+        db=db,
+        system=system,
+    )
+    assert plan.entries[0].resolved is existing
+    assert plan.entries[1].resolved is fresh
+
+
+async def test_a_repeated_record_resolves_to_the_first_and_is_applied_once():
+    idx = _index()
+    ref = _sp("m1")
+    first = _m("alex", display_name="first")
+    second = _m("alex", display_name="second")
+    plan = _plan(
+        [_inc(first, refs=[ref]), _inc(second, refs=[ref])],
+        idx,
+        ImportConflictStrategy.UPDATE,
+    )
+    db, system = _StubSession(), _system(safeguarded=True)
     r1 = await resolve_member(
         first,
+        entry=plan.entries[0],
         index=idx,
-        strategy=ImportConflictStrategy.SKIP,
+        strategy=ImportConflictStrategy.UPDATE,
         db=db,
         system=system,
     )
-    assert r1.disposition == "created"
-    # A later row in the same batch with the same key dedups against the
-    # one just created, not a fresh insert.
-    second = _m("dup")
     r2 = await resolve_member(
         second,
+        entry=plan.entries[1],
         index=idx,
-        strategy=ImportConflictStrategy.SKIP,
+        strategy=ImportConflictStrategy.UPDATE,
         db=db,
         system=system,
     )
-    assert r2.disposition == "skipped"
-    assert r2.member is first
-
-
-async def test_member_and_custom_front_same_name_both_created():
-    idx = MemberMatchIndex()
-    db, system = _StubSession(), _system(safeguarded=True)
-    member = _m("alex", is_cf=False)
-    cf = _m("alex", is_cf=True)
-    r1 = await resolve_member(
-        member,
-        index=idx,
-        strategy=ImportConflictStrategy.SKIP,
-        db=db,
-        system=system,
-    )
-    r2 = await resolve_member(
-        cf, index=idx, strategy=ImportConflictStrategy.SKIP, db=db, system=system
-    )
-    assert r1.disposition == "created"
-    assert r2.disposition == "created"  # different scope, no false match
+    assert r1.disposition == "created" and r1.member is first
+    assert r2.disposition == "skipped" and r2.member is first
+    assert first.display_name == "first"
 
 
 # --- the privacy raise gate ------------------------------------------------
@@ -259,12 +766,10 @@ async def test_member_and_custom_front_same_name_both_created():
 
 
 async def _update(existing, candidate, *, db, system):
-    idx = MemberMatchIndex()
-    idx.register(existing)
-    return await resolve_member(
+    return await _resolve(
         candidate,
-        index=idx,
-        strategy=ImportConflictStrategy.UPDATE,
+        _index(existing),
+        ImportConflictStrategy.UPDATE,
         db=db,
         system=system,
     )
@@ -380,11 +885,10 @@ async def test_create_holds_a_public_member_under_an_all_public_view():
     """The file cannot be the thing that decides to publish somebody. The row
     still imports - only the level it asked for is dropped to the default."""
     cand = _m("newcomer", privacy=PrivacyLevel.PUBLIC, display_name="Newcomer")
-    idx = MemberMatchIndex()
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=idx,
-        strategy=ImportConflictStrategy.SKIP,
+        MemberMatchIndex(),
+        ImportConflictStrategy.SKIP,
         db=_StubSession(rows=[], all_public=True),
         system=_system(safeguarded=True),
     )
@@ -399,10 +903,10 @@ async def test_create_holds_under_the_create_strategy_too():
     """CREATE bypasses matching entirely, so it would otherwise be the way
     round the hold the other two strategies apply."""
     cand = _m("newcomer", privacy=PrivacyLevel.PUBLIC)
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=MemberMatchIndex(),
-        strategy=ImportConflictStrategy.CREATE,
+        MemberMatchIndex(),
+        ImportConflictStrategy.CREATE,
         db=_StubSession(rows=[], all_public=True),
         system=_system(safeguarded=True),
     )
@@ -414,10 +918,10 @@ async def test_create_keeps_public_when_no_view_would_publish_them():
     """The hold must not flatten every import: with no such view, a new public
     member was never an exposure and their level stands."""
     cand = _m("newcomer", privacy=PrivacyLevel.PUBLIC)
-    res = await resolve_member(
+    res = await _resolve(
         cand,
-        index=MemberMatchIndex(),
-        strategy=ImportConflictStrategy.SKIP,
+        MemberMatchIndex(),
+        ImportConflictStrategy.SKIP,
         db=_StubSession(rows=[], all_public=False),
         system=_system(safeguarded=True),
     )
@@ -431,10 +935,10 @@ async def test_create_never_asks_about_a_member_that_is_not_public():
     db = _StubSession(rows=[], all_public=True)
     for level in (PrivacyLevel.PRIVATE, PrivacyLevel.FRIENDS):
         cand = _m("q", privacy=level)
-        res = await resolve_member(
+        res = await _resolve(
             cand,
-            index=MemberMatchIndex(),
-            strategy=ImportConflictStrategy.CREATE,
+            MemberMatchIndex(),
+            ImportConflictStrategy.CREATE,
             db=db,
             system=_system(safeguarded=True),
         )
@@ -450,50 +954,12 @@ async def test_the_all_public_answer_is_asked_once_per_import():
     db = _StubSession(rows=[], all_public=True)
     system = _system(safeguarded=True)
     for i in range(5):
-        await resolve_member(
+        await _resolve(
             _m(f"m{i}", privacy=PrivacyLevel.PUBLIC),
-            index=idx,
-            strategy=ImportConflictStrategy.CREATE,
+            idx,
+            ImportConflictStrategy.CREATE,
             db=db,
             system=system,
         )
     assert db.queries == 1
     assert idx.all_public_view is True
-
-
-# --- count_new_members (cap sizing) ----------------------------------------
-
-
-def test_count_new_members_excludes_existing_and_intra_batch_dupes():
-    idx = MemberMatchIndex()
-    idx.register(_m("exists"))
-    keys = [
-        ("exists", None, False),  # already in system -> not new
-        ("fresh", None, False),   # new
-        ("fresh", None, False),   # intra-batch dup of the previous -> not new
-        ("fresh", None, True),    # custom front, different scope -> new
-    ]
-    assert count_new_members(keys, index=idx, strategy=ImportConflictStrategy.SKIP) == 2
-
-
-def test_count_new_members_pk_id_path():
-    idx = MemberMatchIndex()
-    idx.register(_m("hashA", pk_id="abcd"))
-    keys = [
-        ("hashZ", "abcd", False),  # matches existing by pk id -> not new
-        ("hashY", "wxyz", False),  # new pk id
-        ("hashY", "wxyz", False),  # intra-batch dup pk id -> not new
-    ]
-    assert count_new_members(keys, index=idx, strategy=ImportConflictStrategy.UPDATE) == 1
-
-
-def test_count_new_members_create_counts_everything():
-    idx = MemberMatchIndex()
-    idx.register(_m("exists"))
-    keys = [("exists", None, False), ("exists", None, False)]
-    assert count_new_members(keys, index=idx, strategy=ImportConflictStrategy.CREATE) == 2
-
-
-def test_candidate_key_shape():
-    m = _m("h", pk_id="abcd", is_cf=True)
-    assert candidate_key(m) == ("h", "abcd", True)

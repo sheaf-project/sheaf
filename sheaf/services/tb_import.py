@@ -52,12 +52,15 @@ from sheaf.services.import_content_dedup import (
     load_group_member_guard,
 )
 from sheaf.services.import_dedup import (
+    APP_TUPPERBOX,
     ImportConflictStrategy,
-    candidate_key,
-    count_new_members,
+    IncomingMember,
     load_member_match_index,
+    plan_member_matches,
     privacy_hold_warning,
+    record_source_refs,
     resolve_member,
+    source_ref,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
@@ -150,21 +153,29 @@ async def run_import(
     # Build candidates first (no DB writes), so the member-cap check
     # below counts only the rows this run would actually CREATE.
     candidates: list[tuple[Member, str | None]] = []
+    incoming: list[IncomingMember] = []
     tuppers_no_name = 0
     for tupper in tuppers:
         member = _build_member(tupper, system.id, report)
         if member is None:
             tuppers_no_name += 1
             continue
-        candidates.append((member, _tupper_id(tupper)))
+        tid = _tupper_id(tupper)
+        candidates.append((member, tid))
+        # A tupper id is a bare number and the export names no account, so
+        # the planner only trusts it together with the name (see
+        # import_dedup._WEAK_ID_APPS).
+        incoming.append(
+            IncomingMember.of(
+                member, key=tid, refs=[source_ref(APP_TUPPERBOX, "tuppers", tid)]
+            )
+        )
 
-    index = await load_member_match_index(db, system.id)
-    new_count = count_new_members(
-        [candidate_key(m) for m, _ in candidates],
-        index=index,
-        strategy=options.conflict_strategy,
+    index = await load_member_match_index(db, system)
+    plan = plan_member_matches(
+        incoming, index=index, strategy=options.conflict_strategy
     )
-    await enforce_import_member_cap(db, system, new_count)
+    await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). Beyond members, Tupperbox only
     # writes groups; hard-fail before writing if they blow the cap. Gross
@@ -175,9 +186,10 @@ async def run_import(
 
     id_to_member: dict[str, Member] = {}
     tuppers_no_id = 0
-    for member, tid in candidates:
+    for (member, tid), entry in zip(candidates, plan.entries, strict=True):
         resolution = await resolve_member(
             member,
+            entry=entry,
             index=index,
             strategy=options.conflict_strategy,
             db=db,
@@ -201,6 +213,8 @@ async def run_import(
             id_to_member[tid] = resolution.member
 
     await db.flush()
+    record_source_refs(db, system, plan, index=index)
+    warnings.extend(plan.warnings())
 
     if options.groups:
         result.groups_imported, result.groups_skipped, group_warnings = (
@@ -229,11 +243,10 @@ async def run_import(
     # Clamp tally goes last so a "3 member names were shortened" note follows
     # the per-record warnings in the job log.
     result.warnings = warnings + report.to_warnings()
-    # See pk_import.run_import for the full rationale: `get_db`'s
-    # auto-commit runs after the response is sent, which races a
-    # follow-up request on slow CI. Commit explicitly here so writes
-    # are visible by the time the client receives the response.
-    await db.commit()
+    # No commit here: the runner commits the import together with the job's
+    # terminal status, which is what makes a failure write nothing and keeps
+    # the per-system import lock held for the whole run. (This used to commit
+    # for the benefit of the synchronous endpoint it was written for.)
     return result
 
 

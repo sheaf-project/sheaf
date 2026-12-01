@@ -23,7 +23,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -35,6 +35,7 @@ from sheaf.observability.metrics import (
     imports_completed_total,
     imports_started_total,
 )
+from sheaf.services.import_dedup import current_import_job_id
 from sheaf.services.import_parsing import ImportPayloadError
 from sheaf.services.import_storage import delete_payload
 
@@ -114,8 +115,15 @@ def append_event(
     flag_modified(job, "events")
 
 
+# "SH" + 0x0002: one import at a time per system. Same two-int4 scheme as
+# the front-switch lock in api/v1/fronts.py (0x0001); a key collision
+# between two different systems only makes their imports take turns.
+_IMPORT_SYSTEM_LOCK_NS = 0x53480002
+
+
 async def load_user_system(db: AsyncSession, user_id: uuid.UUID) -> System:
-    """Locate the importing user's system, or raise ImportPayloadError.
+    """Locate the importing user's system and take its import lock, or
+    raise ImportPayloadError.
 
     Shared by every per-source handler — an import has to land somewhere,
     and "you haven't created a system yet" is a user-facing precondition
@@ -126,8 +134,22 @@ async def load_user_system(db: AsyncSession, user_id: uuid.UUID) -> System:
     system = result.scalar_one_or_none()
     if system is None:
         raise ImportPayloadError(
-            "no system found on this account — create a system before importing"
+            "no system found on this account - create a system before importing"
         )
+    # One import at a time per system. An import reads the roster, decides
+    # what is new, then writes: two running together would each decide
+    # against the same roster and both create the same members, and the
+    # second to record its source refs would hit the unique index and fail.
+    # Transaction-scoped, so it lasts exactly as long as the import's one
+    # transaction and a crashed worker cannot leave it held. Every handler
+    # comes through here before it reads anything it will match against.
+    await db.execute(
+        text(
+            "SELECT pg_advisory_xact_lock("
+            "CAST(:ns AS integer), CAST(:key AS integer))"
+        ),
+        {"ns": _IMPORT_SYSTEM_LOCK_NS, "key": system.id.int & 0x7FFFFFFF},
+    )
     return system
 
 
@@ -287,6 +309,9 @@ async def run_import_tick(db: AsyncSession) -> dict:
         job.user_id,
     )
     job_id = job.id
+    # Lets the refs an import records say which job recorded them, without
+    # every per-source service having to be handed the job.
+    job_token = current_import_job_id.set(job_id)
     try:
         await handler(job, db)
     except Exception as exc:
@@ -339,6 +364,8 @@ async def run_import_tick(db: AsyncSession) -> dict:
                 last_error=str(exc)[:8000],
             )
         return {"items_processed": 1, "details": f"failed: {job_id}"}
+    finally:
+        current_import_job_id.reset(job_token)
 
     await _finalize(job, db, status=ImportJobStatus.COMPLETE)
     logger.info(

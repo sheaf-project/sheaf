@@ -62,6 +62,16 @@ def member_note_aad(member_id) -> bytes:
     return field_aad("members", "note", member_id)
 
 
+# member_source_refs
+
+def member_source_ref_source_id_aad(ref_id) -> bytes:
+    return field_aad("member_source_refs", "source_id", ref_id)
+
+
+def member_source_ref_account_aad(ref_id) -> bytes:
+    return field_aad("member_source_refs", "account", ref_id)
+
+
 # systems
 
 def system_note_aad(system_id) -> bytes:
