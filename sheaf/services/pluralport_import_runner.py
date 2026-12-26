@@ -50,6 +50,35 @@ from sheaf.services.pluralport_import import (
 logger = logging.getLogger("sheaf.imports.pluralport")
 
 
+# The longest app name the provenance line will quote from a file.
+_PROVENANCE_APP_MAX = 40
+
+
+def _provenance_app(envelope: dict, options) -> str | None:
+    """The app to name in a new member's "Imported from ..." line, or None
+    for no line.
+
+    None when the option is off, and always None for a file Sheaf wrote:
+    restoring Sheaf's own export must put notes back exactly as they were.
+    The name comes out of an uploaded file and goes into a member's note,
+    so it is cut to printable text of a sane length first.
+    """
+    if not options.provenance_note:
+        return None
+    producer = envelope.get("producer")
+    producer = producer if isinstance(producer, dict) else {}
+    app_id = producer.get("app_id")
+    name = producer.get("app")
+    for value in (app_id, name):
+        if isinstance(value, str) and value.strip().lower() == "sheaf":
+            return None
+    label = name if isinstance(name, str) else app_id
+    if not isinstance(label, str):
+        return "another app"
+    label = " ".join("".join(c for c in label if c.isprintable()).split())
+    return label[:_PROVENANCE_APP_MAX] or "another app"
+
+
 def _note_lineage(job: ImportJob, envelope: dict) -> None:
     lineage = inherited_lineage(envelope)
     if not lineage:
@@ -210,6 +239,8 @@ async def _run_json(job: ImportJob, db: AsyncSession, blob: bytes) -> None:
         conflict_strategy=options.conflict_strategy,
         system_profile=options.system_profile,
         member_ids=options.member_ids,
+        member_resolutions=options.member_resolutions,
+        provenance_app=_provenance_app(envelope, options),
         fronts=options.fronts,
         groups=options.groups,
         tags=options.tags,
@@ -290,6 +321,8 @@ async def _run_archive(
         conflict_strategy=options.conflict_strategy,
         system_profile=options.system_profile,
         member_ids=options.member_ids,
+        member_resolutions=options.member_resolutions,
+        provenance_app=_provenance_app(envelope, options),
         fronts=options.fronts,
         groups=options.groups,
         tags=options.tags,

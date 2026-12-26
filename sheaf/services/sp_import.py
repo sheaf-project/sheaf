@@ -68,9 +68,11 @@ from sheaf.services.import_dedup import (
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_parsing import sanitize_external_avatar_url
 from sheaf.services.member_defaults import default_fronting_private
 from sheaf.services.member_limits import enforce_import_member_cap
@@ -346,14 +348,27 @@ def preview(data: dict) -> SPPreviewSummary:
         member_count=len(members),
         members=[
             SPPreviewMember(
-                id=m.get("_id", ""), name=_coerce_str(m.get("name")) or "unnamed"
+                id=m.get("_id", ""),
+                name=_coerce_str(m.get("name")) or "unnamed",
+                **member_details(
+                    display_name=m.get("displayName"),
+                    pronouns=m.get("pronouns"),
+                    color=_normalize_color(m.get("color")),
+                    pluralkit_id=_sp_pluralkit_id(m),
+                    description=m.get("desc"),
+                ),
             )
             for m in members
         ],
         custom_front_count=len(custom_fronts),
         custom_fronts=[
             SPPreviewCustomFront(
-                id=cf.get("_id", ""), name=_coerce_str(cf.get("name")) or "unnamed"
+                id=cf.get("_id", ""),
+                name=_coerce_str(cf.get("name")) or "unnamed",
+                **member_details(
+                    color=_normalize_color(cf.get("color")),
+                    description=cf.get("desc"),
+                ),
             )
             for cf in custom_fronts
         ],
@@ -400,13 +415,7 @@ async def run_import(
     # from an avatarUuid (their avatars are served from the owner's namespace).
     # Resolved up front so it's available whether or not the profile runs.
     sp_users = _get_collection(data, "users")
-    sp_owner_id = ""
-    if sp_users:
-        sp_owner_id = (
-            _coerce_str(sp_users[0].get("uid"))
-            or _coerce_str(sp_users[0].get("_id"))
-            or ""
-        )
+    sp_owner_id = _sp_owner_id(data)
 
     # --- System profile ---
     if options.system_profile:
@@ -503,19 +512,7 @@ async def run_import(
             privacy=_map_privacy(sp_m.get("private", True)),
         )
         member_candidates.append((member, sp_id))
-        incoming.append(
-            IncomingMember.of(
-                member,
-                key=sp_id,
-                refs=[source_ref(APP_SIMPLY_PLURAL, "members", sp_id, sp_owner_id)],
-                # SimplyPlural's own record of which PluralKit member this
-                # is, so the two apps' copies of one member find each other
-                # whichever is imported first.
-                cross_refs=[
-                    source_ref(APP_PLURALKIT, "members", _sp_pluralkit_id(sp_m))
-                ],
-            )
-        )
+        incoming.append(describe_member(sp_m, sp_owner_id))
 
     # --- Custom fronts → imported as Members with is_custom_front=True ---
     # SP's "frontStatuses" are non-counting fronting entities like "Asleep"
@@ -559,23 +556,16 @@ async def run_import(
                 fronting_private=default_fronting_private(is_custom_front=True),
             )
             custom_front_candidates.append((member, sp_id))
-            incoming.append(
-                IncomingMember.of(
-                    member,
-                    key=sp_id,
-                    refs=[
-                        source_ref(
-                            APP_SIMPLY_PLURAL, "frontStatuses", sp_id, sp_owner_id
-                        )
-                    ],
-                )
-            )
+            incoming.append(describe_custom_front(sp_cf, sp_owner_id))
 
     # Match against existing roster, then hard-fail before writing anything
     # if the NEW rows would blow the cap.
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        incoming, index=index, strategy=options.conflict_strategy
+        incoming,
+        index=index,
+        strategy=options.conflict_strategy,
+        decisions=options.member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
     member_entries = plan.entries[: len(member_candidates)]
@@ -623,6 +613,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "Simply Plural")
             db.add(resolution.member)
             result.members_imported += 1
         elif resolution.disposition == "updated":
@@ -647,6 +639,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "Simply Plural")
             db.add(resolution.member)
             result.custom_fronts_imported += 1
         elif resolution.disposition == "updated":
@@ -1145,6 +1139,73 @@ def _sp_avatar_url(obj: dict, owner_id: str | None) -> str | None:
             f"{_SP_AVATAR_BASE}/{owner}/{avatar_uuid}"
         )
     return None
+
+
+def _sp_owner_id(data: dict) -> str:
+    """The id of the SimplyPlural account an export was taken from.
+
+    Used to build avatar URLs (avatars are served from the owner's
+    namespace) and as the account every member id in the file belongs to.
+    """
+    sp_users = _get_collection(data, "users")
+    if not sp_users:
+        return ""
+    return (
+        _coerce_str(sp_users[0].get("uid"))
+        or _coerce_str(sp_users[0].get("_id"))
+        or ""
+    )
+
+
+def _sp_key(record: dict) -> str | None:
+    sp_id = record.get("_id")
+    return sp_id if isinstance(sp_id, str) else None
+
+
+def describe_member(sp_m: dict, owner_id: str) -> IncomingMember:
+    """What the match planner is told about one SP member record.
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = clamp_str(_coerce_str(sp_m.get("name")) or "unnamed", il.M_NAME)
+    pk_id = _sp_pluralkit_id(sp_m)
+    return IncomingMember.build(
+        key=_sp_key(sp_m),
+        name_hash=blind_index(name),
+        is_custom_front=False,
+        pluralkit_id=pk_id,
+        refs=[source_ref(APP_SIMPLY_PLURAL, "members", sp_m.get("_id"), owner_id)],
+        # SimplyPlural's own record of which PluralKit member this is, so
+        # the two apps' copies of one member find each other whichever is
+        # imported first.
+        cross_refs=[source_ref(APP_PLURALKIT, "members", pk_id)],
+    )
+
+
+def describe_custom_front(sp_cf: dict, owner_id: str) -> IncomingMember:
+    """As `describe_member`, for a front status (a custom front here)."""
+    name = clamp_str(_coerce_str(sp_cf.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_sp_key(sp_cf),
+        name_hash=blind_index(name),
+        is_custom_front=True,
+        refs=[
+            source_ref(APP_SIMPLY_PLURAL, "frontStatuses", sp_cf.get("_id"), owner_id)
+        ],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every member and custom front in an SP export, for the match planner."""
+    owner_id = _sp_owner_id(data)
+    return [
+        *(describe_member(m, owner_id) for m in _get_collection(data, "members")),
+        *(
+            describe_custom_front(cf, owner_id)
+            for cf in _get_collection_alt(data, "frontStatuses", "customFronts")
+        ),
+    ]
 
 
 def _sp_pluralkit_id(sp_m: dict) -> str | None:

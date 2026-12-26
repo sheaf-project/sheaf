@@ -9,6 +9,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import (
+    ImportPreviewMember,
+    MemberMatchPreview,
+    MemberResolutions,
+    ProvenanceNote,
+)
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -21,6 +27,8 @@ class PKImportOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    provenance_note: ProvenanceNote = True
     system_profile: bool = True
     member_ids: list[str] | None = Field(
         default=None,
@@ -53,9 +61,8 @@ class PKApiImportRequest(PKApiCredentials):
     options: PKImportOptions = Field(default_factory=PKImportOptions)
 
 
-class PKPreviewMember(BaseModel):
-    id: str  # PK HID
-    name: str
+class PKPreviewMember(ImportPreviewMember):
+    """`id` is the PK HID."""
 
 
 class PKPreviewSummary(BaseModel):
@@ -67,6 +74,9 @@ class PKPreviewSummary(BaseModel):
     earliest_switch: datetime | None = None
     latest_switch: datetime | None = None
     limit_warnings: list[str] = []
+    # What the import would do with each member as things stand, for the
+    # review step. Filled in by the preview endpoint, which knows the roster.
+    member_matches: list[MemberMatchPreview] = []
 
 
 class PKImportResult(BaseModel):

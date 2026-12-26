@@ -9,6 +9,12 @@ research note.
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import (
+    ImportPreviewMember,
+    MemberMatchPreview,
+    MemberResolutions,
+    ProvenanceNote,
+)
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -25,6 +31,8 @@ class AmpersandImportOptions(BaseModel):
     # content sections default on because an Ampersand export is a
     # one-shot migration and the user expects their data to come across.
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    provenance_note: ProvenanceNote = True
     member_ids: list[str] | None = Field(
         None, max_length=10_000, description="Ampersand member UUIDs to import. None = all."
     )
@@ -43,9 +51,16 @@ class AmpersandImportOptions(BaseModel):
     images: bool = True
 
 
+class AmpersandPreviewMember(ImportPreviewMember):
+    is_custom_front: bool = False
+
+
 class AmpersandPreviewSummary(BaseModel):
     system_count: int = 0
     member_count: int = 0
+    # Every member and custom front that has an id, so the review step has
+    # something to show and select by.
+    members: list[AmpersandPreviewMember] = []
     custom_front_count: int = 0
     front_history_count: int = 0
     tag_count: int = 0
@@ -57,6 +72,9 @@ class AmpersandPreviewSummary(BaseModel):
     reminder_count: int = 0
     asset_count: int = 0
     limit_warnings: list[str] = []
+    # What the import would do with each member as things stand, for the
+    # review step. Filled in by the preview endpoint, which knows the roster.
+    member_matches: list[MemberMatchPreview] = []
 
 
 class AmpersandImportResult(BaseModel):

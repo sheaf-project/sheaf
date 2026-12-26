@@ -1,4 +1,4 @@
-import { type ChangeEvent, useState } from "react";
+import { type ChangeEvent, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
@@ -9,7 +9,6 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
 import {
   type SPPreviewSummary,
   previewImport as previewSP,
@@ -48,11 +47,18 @@ import {
   previewImport as previewBerrytree,
 } from "@/lib/berrytree-import";
 import {
+  type MemberFieldPolicy,
   createApiImport,
   createFileImport,
   newIdempotencyKey,
 } from "@/lib/imports";
 import { Input } from "@/components/ui/input";
+import {
+  FieldPolicyField,
+  MemberReview,
+  ProvenanceField,
+} from "@/components/import/member-review";
+import { useMemberReview } from "@/hooks/use-member-review";
 
 type Source =
   | "choose"
@@ -285,10 +291,8 @@ function SheafImportFlow({ onBack }: { onBack: () => void }) {
   const [idemKey] = useState(newIdempotencyKey);
 
   const [systemProfile, setSystemProfile] = useState(true);
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
   const [importFronts, setImportFronts] = useState(true);
   const [importGroups, setImportGroups] = useState(true);
   const [importTags, setImportTags] = useState(true);
@@ -301,9 +305,8 @@ function SheafImportFlow({ onBack }: { onBack: () => void }) {
   // Only meaningful for the export-with-images zip (preview.archive).
   const [restoreImages, setRestoreImages] = useState(true);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  const review = useMemberReview(preview?.members, preview?.member_matches);
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -331,7 +334,7 @@ function SheafImportFlow({ onBack }: { onBack: () => void }) {
         idempotencyKey: idemKey,
         options: {
           system_profile: systemProfile,
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
           fronts: importFronts,
           groups: importGroups,
@@ -353,15 +356,6 @@ function SheafImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -497,18 +491,11 @@ function SheafImportFlow({ onBack }: { onBack: () => void }) {
                 </div>
               )}
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
-              />
-
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -537,19 +524,34 @@ function SPImportFlow({ onBack }: { onBack: () => void }) {
   const [idemKey] = useState(newIdempotencyKey);
 
   const [systemProfile, setSystemProfile] = useState(true);
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [customFronts, setCustomFronts] = useState(true);
   const [customFields, setCustomFields] = useState(true);
   const [groups, setGroups] = useState(true);
   const [frontHistory, setFrontHistory] = useState(false);
 
-  // Custom fronts also become members and count toward the cap.
-  const importIncoming =
-    (allMembers ? (preview?.member_count ?? 0) : selectedMembers.size) +
-    (customFronts ? (preview?.custom_front_count ?? 0) : 0);
+  // Custom fronts also become members and count toward the cap. They are
+  // matched like members but come in (or not) as a set, by the option above.
+  const records = useMemo(
+    () =>
+      preview && [
+        ...preview.members,
+        ...preview.custom_fronts.map((cf) => ({
+          ...cf,
+          customFront: true,
+          selectable: false,
+        })),
+      ],
+    [preview],
+  );
+  const review = useMemberReview(
+    records ?? undefined,
+    preview?.member_matches,
+    customFronts,
+  );
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -576,8 +578,9 @@ function SPImportFlow({ onBack }: { onBack: () => void }) {
         idempotencyKey: idemKey,
         options: {
           system_profile: systemProfile,
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           custom_fronts: customFronts,
           custom_fields: customFields,
           groups,
@@ -589,15 +592,6 @@ function SPImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -680,18 +674,17 @@ function SPImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setFrontHistory}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app="Simply Plural"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -730,16 +723,14 @@ function PKImportFlow({ onBack }: { onBack: () => void }) {
   const [apiBusy, setApiBusy] = useState(false);
 
   const [systemProfile, setSystemProfile] = useState(true);
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [groups, setGroups] = useState(true);
   const [frontHistory, setFrontHistory] = useState(false);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  const review = useMemberReview(preview?.members, preview?.member_matches);
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -782,8 +773,9 @@ function PKImportFlow({ onBack }: { onBack: () => void }) {
     setError(null);
     const options = {
       system_profile: systemProfile,
-      member_ids: allMembers ? null : Array.from(selectedMembers),
+      ...review.options(),
       conflict_strategy: conflictStrategy,
+      provenance_note: provenanceNote,
       groups,
       front_history: frontHistory,
     };
@@ -810,15 +802,6 @@ function PKImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -999,18 +982,17 @@ function PKImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setFrontHistory}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app="PluralKit"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -1038,15 +1020,13 @@ function TBImportFlow({ onBack }: { onBack: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [idemKey] = useState(newIdempotencyKey);
 
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [groups, setGroups] = useState(true);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  const review = useMemberReview(preview?.members, preview?.member_matches);
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -1072,8 +1052,9 @@ function TBImportFlow({ onBack }: { onBack: () => void }) {
         file,
         idempotencyKey: idemKey,
         options: {
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           groups,
         },
       });
@@ -1082,15 +1063,6 @@ function TBImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -1148,18 +1120,17 @@ function TBImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setGroups}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app="Tupperbox"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -1188,10 +1159,9 @@ function PSImportFlow({ onBack }: { onBack: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [idemKey] = useState(newIdempotencyKey);
 
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [systemProfile, setSystemProfile] = useState(true);
   const [customFronts, setCustomFronts] = useState(true);
   const [memberAvatars, setMemberAvatars] = useState(true);
@@ -1203,9 +1173,18 @@ function PSImportFlow({ onBack }: { onBack: () => void }) {
   const [chatMessages, setChatMessages] = useState(true);
   const [polls, setPolls] = useState(true);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  // PluralSpace lists custom fronts among the members, picked by id like
+  // any other, and the option above can leave them all out.
+  const records = useMemo(
+    () =>
+      preview?.members.map((m) => ({
+        ...m,
+        customFront: m.is_custom_front,
+      })),
+    [preview],
+  );
+  const review = useMemberReview(records, preview?.member_matches, customFronts);
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -1232,8 +1211,9 @@ function PSImportFlow({ onBack }: { onBack: () => void }) {
         idempotencyKey: idemKey,
         options: {
           system_profile: systemProfile,
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           custom_fronts: customFronts,
           member_avatars: memberAvatars,
           roles_as_tags: rolesAsTags,
@@ -1250,15 +1230,6 @@ function PSImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -1384,18 +1355,17 @@ function PSImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setPolls}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app="PluralSpace"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -1426,10 +1396,9 @@ function PrismImportFlow({ onBack }: { onBack: () => void }) {
   const [previewing, setPreviewing] = useState(false);
   const [idemKey] = useState(newIdempotencyKey);
 
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [systemProfile, setSystemProfile] = useState(true);
   const [memberAvatars, setMemberAvatars] = useState(true);
   const [memberGroups, setMemberGroups] = useState(true);
@@ -1441,9 +1410,8 @@ function PrismImportFlow({ onBack }: { onBack: () => void }) {
   const [memberBoardPosts, setMemberBoardPosts] = useState(true);
   const [mediaAttachments, setMediaAttachments] = useState(true);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  const review = useMemberReview(preview?.members, preview?.member_matches);
+  const importIncoming = review.newCount;
 
   function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -1486,8 +1454,9 @@ function PrismImportFlow({ onBack }: { onBack: () => void }) {
         credential: passphrase,
         options: {
           system_profile: systemProfile,
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           member_avatars: memberAvatars,
           member_groups: memberGroups,
           custom_fields: customFields,
@@ -1507,15 +1476,6 @@ function PrismImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -1670,18 +1630,17 @@ function PrismImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setMediaAttachments}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app="Prism"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -1712,10 +1671,9 @@ function OPImportFlow({ onBack }: { onBack: () => void }) {
   const [idemKey] = useState(newIdempotencyKey);
 
   const [systemProfile, setSystemProfile] = useState(true);
-  const [allMembers, setAllMembers] = useState(true);
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
-  const [selectedMembers, setSelectedMembers] = useState<Set<string>>(new Set());
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [importFronts, setImportFronts] = useState(true);
   const [importGroups, setImportGroups] = useState(true);
   const [importTags, setImportTags] = useState(true);
@@ -1728,9 +1686,8 @@ function OPImportFlow({ onBack }: { onBack: () => void }) {
   // Only meaningful for the .pluralport.zip bundle (preview.archive).
   const [restoreImages, setRestoreImages] = useState(true);
 
-  const importIncoming = allMembers
-    ? (preview?.member_count ?? 0)
-    : selectedMembers.size;
+  const review = useMemberReview(preview?.members, preview?.member_matches);
+  const importIncoming = review.newCount;
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -1758,8 +1715,9 @@ function OPImportFlow({ onBack }: { onBack: () => void }) {
         idempotencyKey: idemKey,
         options: {
           system_profile: systemProfile,
-          member_ids: allMembers ? null : Array.from(selectedMembers),
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           fronts: importFronts,
           groups: importGroups,
           tags: importTags,
@@ -1780,15 +1738,6 @@ function OPImportFlow({ onBack }: { onBack: () => void }) {
       setError(apiErrorMessage(err, "Import failed"));
       setStep("preview");
     }
-  }
-
-  function toggleMember(id: string) {
-    setSelectedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
   }
 
   return (
@@ -1939,18 +1888,17 @@ function OPImportFlow({ onBack }: { onBack: () => void }) {
                 </div>
               )}
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
-              <MemberSelector
-                members={preview.members}
-                totalCount={preview.member_count}
-                allMembers={allMembers}
-                setAllMembers={setAllMembers}
-                selectedMembers={selectedMembers}
-                toggleMember={toggleMember}
+              <ProvenanceField
+                app={null}
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
               />
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
@@ -1987,7 +1935,8 @@ function AmpersandImportFlow({ onBack }: { onBack: () => void }) {
   const [idemKey] = useState(newIdempotencyKey);
 
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [customFronts, setCustomFronts] = useState(true);
   const [tags, setTags] = useState(true);
   const [customFields, setCustomFields] = useState(true);
@@ -1998,6 +1947,18 @@ function AmpersandImportFlow({ onBack }: { onBack: () => void }) {
   const [boardMessages, setBoardMessages] = useState(true);
   const [reminders, setReminders] = useState(true);
   const [images, setImages] = useState(true);
+
+  // Ampersand lists custom fronts among the members, picked by id like any
+  // other, and the option below can leave them all out.
+  const records = useMemo(
+    () =>
+      preview?.members.map((m) => ({
+        ...m,
+        customFront: m.is_custom_front,
+      })),
+    [preview],
+  );
+  const review = useMemberReview(records, preview?.member_matches, customFronts);
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -2023,7 +1984,9 @@ function AmpersandImportFlow({ onBack }: { onBack: () => void }) {
         file,
         idempotencyKey: idemKey,
         options: {
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           custom_fronts: customFronts,
           tags,
           custom_fields: customFields,
@@ -2157,24 +2120,28 @@ function AmpersandImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setImages}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
+              <ProvenanceField
+                app="Ampersand"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
+              />
+
               <p className="text-xs text-muted-foreground">
-                Members are matched by name; journals, notes, polls and
-                reminders are created fresh, so re-importing the same file
-                duplicates those. Import once into a fresh system for best
-                results.
+                Journals, notes, polls and reminders are created fresh, so
+                importing the same file twice duplicates those. Members,
+                groups, tags and custom fields are not duplicated.
               </p>
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
 
-              <ImportSubmit
-                incoming={preview.member_count}
-                onImport={handleImport}
-              />
+              <ImportSubmit incoming={review.newCount} onImport={handleImport} />
             </CardContent>
           </Card>
         </div>
@@ -2198,13 +2165,34 @@ function BerrytreeImportFlow({ onBack }: { onBack: () => void }) {
   const [idemKey] = useState(newIdempotencyKey);
 
   const [conflictStrategy, setConflictStrategy] =
-    useState<ConflictStrategy>("skip");
+    useState<MemberFieldPolicy>("skip");
+  const [provenanceNote, setProvenanceNote] = useState(true);
   const [customFronts, setCustomFronts] = useState(true);
   const [customFields, setCustomFields] = useState(true);
   const [tags, setTags] = useState(true);
   const [folders, setFolders] = useState(true);
   const [frontHistory, setFrontHistory] = useState(true);
   const [templates, setTemplates] = useState(false);
+
+  // Custom statuses become custom fronts. They are matched like members
+  // but come in (or not) as a set, by the option below.
+  const records = useMemo(
+    () =>
+      preview && [
+        ...preview.members,
+        ...preview.custom_fronts.map((cf) => ({
+          ...cf,
+          customFront: true,
+          selectable: false,
+        })),
+      ],
+    [preview],
+  );
+  const review = useMemberReview(
+    records ?? undefined,
+    preview?.member_matches,
+    customFronts,
+  );
 
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
@@ -2230,7 +2218,9 @@ function BerrytreeImportFlow({ onBack }: { onBack: () => void }) {
         file,
         idempotencyKey: idemKey,
         options: {
+          ...review.options(),
           conflict_strategy: conflictStrategy,
+          provenance_note: provenanceNote,
           custom_fronts: customFronts,
           custom_fields: customFields,
           tags,
@@ -2359,24 +2349,29 @@ function BerrytreeImportFlow({ onBack }: { onBack: () => void }) {
                 onChange={setTemplates}
               />
 
-              <ConflictStrategyField
+              <MemberReview review={review} />
+
+              <FieldPolicyField
                 value={conflictStrategy}
                 onChange={setConflictStrategy}
               />
 
+              <ProvenanceField
+                app="BerryTree"
+                checked={provenanceNote}
+                onChange={setProvenanceNote}
+              />
+
               <p className="text-xs text-muted-foreground">
-                Members are matched by name. Importing the same file twice
-                reuses the members, folders and tags it already created rather
-                than duplicating them.
+                Importing the same file twice reuses the members, folders and
+                tags it already created rather than duplicating them.
               </p>
 
               <ImportLimitWarnings warnings={preview.limit_warnings} />
 
               <ImportSubmit
                 incoming={
-                  preview.member_count +
-                  (customFronts ? preview.custom_front_count : 0) +
-                  (templates ? preview.template_count : 0)
+                  review.newCount + (templates ? preview.template_count : 0)
                 }
                 onImport={handleImport}
               />
@@ -2480,57 +2475,6 @@ function ImportingCard() {
   );
 }
 
-function MemberSelector({
-  members,
-  totalCount,
-  allMembers,
-  setAllMembers,
-  selectedMembers,
-  toggleMember,
-}: {
-  members: { id: string; name: string }[];
-  totalCount: number;
-  allMembers: boolean;
-  setAllMembers: (v: boolean) => void;
-  selectedMembers: Set<string>;
-  toggleMember: (id: string) => void;
-}) {
-  return (
-    <div className="space-y-2 border-t pt-3">
-      <div className="flex items-center justify-between">
-        <Label>Members</Label>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-7 text-xs"
-          onClick={() => setAllMembers(!allMembers)}
-        >
-          {allMembers ? "Select specific" : "Import all"}
-        </Button>
-      </div>
-      {!allMembers && (
-        <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto">
-          {members.map((m) => (
-            <Badge
-              key={m.id}
-              variant={selectedMembers.has(m.id) ? "default" : "outline"}
-              className="cursor-pointer"
-              onClick={() => toggleMember(m.id)}
-            >
-              {m.name}
-            </Badge>
-          ))}
-        </div>
-      )}
-      {!allMembers && (
-        <p className="text-xs text-muted-foreground">
-          {selectedMembers.size} of {totalCount} selected
-        </p>
-      )}
-    </div>
-  );
-}
-
 function ImportSubmit({
   incoming,
   onImport,
@@ -2559,57 +2503,6 @@ function ImportSubmit({
         Import
       </Button>
     </div>
-  );
-}
-
-type ConflictStrategy = "skip" | "update" | "create";
-
-function ConflictStrategyField({
-  value,
-  onChange,
-}: {
-  value: ConflictStrategy;
-  onChange: (v: ConflictStrategy) => void;
-}) {
-  const options: { value: ConflictStrategy; label: string; hint: string }[] = [
-    {
-      value: "skip",
-      label: "Skip members that already exist",
-      hint: "Re-importing the same export won't duplicate your roster. Existing members are left as they are.",
-    },
-    {
-      value: "update",
-      label: "Update members that already exist",
-      hint: "Overwrite an existing member's details from the import. Use this to refresh from a newer export.",
-    },
-    {
-      value: "create",
-      label: "Always add as new members",
-      hint: "Add every member even if one with the same name or PluralKit ID already exists. Can create duplicates.",
-    },
-  ];
-  return (
-    <fieldset className="space-y-2">
-      <legend className="text-sm font-medium">If a member already exists</legend>
-      {options.map((o) => (
-        <label
-          key={o.value}
-          className="flex items-start gap-2 text-sm cursor-pointer"
-        >
-          <input
-            type="radio"
-            name="conflict-strategy"
-            checked={value === o.value}
-            onChange={() => onChange(o.value)}
-            className="mt-0.5 h-4 w-4 border-input"
-          />
-          <span>
-            {o.label}
-            <span className="block text-xs text-muted-foreground">{o.hint}</span>
-          </span>
-        </label>
-      ))}
-    </fieldset>
   );
 }
 

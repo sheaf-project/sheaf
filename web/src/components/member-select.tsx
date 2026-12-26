@@ -3,14 +3,11 @@ import { useMembers } from "@/hooks/use-members";
 import { useGroupMemberMap, useGroups } from "@/hooks/use-groups";
 import { useTagMemberMap, useTags } from "@/hooks/use-tags";
 import { ColorDot } from "./color-dot";
+import { GroupFilterBadges } from "./group-filter";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import {
-  buildGroupTree,
-  flattenGroupTree,
-  getDescendantIds,
-} from "@/lib/group-tree";
+import { getSubtreeMemberIds } from "@/lib/group-tree";
 
 interface Props {
   selected: string[];
@@ -46,20 +43,9 @@ export function MemberSelect({
 
   // Subtree-inclusive: selecting a group filters to members of it AND all
   // its descendant subgroups.
-  const activeSubtreeIds =
-    activeGroupId !== null
-      ? getDescendantIds(activeGroupId, groups ?? [])
-      : null;
   const activeGroupMembers =
     activeGroupId !== null
-      ? (() => {
-          const union = new Set<string>();
-          for (const gid of [activeGroupId, ...(activeSubtreeIds ?? [])]) {
-            const set = groupMemberMap.get(gid);
-            if (set) for (const id of set) union.add(id);
-          }
-          return union;
-        })()
+      ? getSubtreeMemberIds(activeGroupId, groups ?? [], groupMemberMap)
       : null;
   const activeTagMembers =
     activeTagId !== null ? tagMemberMap.get(activeTagId) : null;
@@ -86,41 +72,11 @@ export function MemberSelect({
   return (
     <div className={cn("space-y-2", className)}>
       {hasGroups && (
-        <div className="flex flex-wrap gap-1.5">
-          <Badge
-            variant={activeGroupId === null ? "default" : "outline"}
-            className="cursor-pointer select-none"
-            onClick={() => setActiveGroupId(null)}
-          >
-            All groups
-          </Badge>
-          {flattenGroupTree(buildGroupTree(groups!), new Set()).map(
-            ({ group: g, depth }) => {
-              const inActiveSubtree = activeSubtreeIds?.has(g.id) ?? false;
-              return (
-                <Badge
-                  key={g.id}
-                  variant={activeGroupId === g.id ? "default" : "outline"}
-                  style={
-                    depth > 0
-                      ? { marginLeft: Math.min(depth, 4) * 10 }
-                      : undefined
-                  }
-                  className={cn(
-                    "cursor-pointer select-none gap-1.5",
-                    inActiveSubtree && "ring-1 ring-primary/50",
-                  )}
-                  onClick={() =>
-                    setActiveGroupId(activeGroupId === g.id ? null : g.id)
-                  }
-                >
-                  {g.color && <ColorDot color={g.color} />}
-                  {g.name}
-                </Badge>
-              );
-            },
-          )}
-        </div>
+        <GroupFilterBadges
+          groups={groups!}
+          activeGroupId={activeGroupId}
+          onChange={setActiveGroupId}
+        />
       )}
       {hasTags && (
         <div className="flex flex-wrap gap-1.5">

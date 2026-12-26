@@ -70,6 +70,7 @@ async def handle_sheaf_archive(job: ImportJob, db: AsyncSession) -> None:
         conflict_strategy=options.conflict_strategy,
         system_profile=options.system_profile,
         member_ids=options.member_ids,
+        member_resolutions=options.member_resolutions,
         fronts=options.fronts,
         groups=options.groups,
         tags=options.tags,

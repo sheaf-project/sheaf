@@ -9,6 +9,21 @@ import type {
 } from "@/types/api";
 import { apiFetch } from "./api-client";
 
+/** Strip the legacy {v: ...} envelope from a stored field value; everything
+ *  else is passed through. */
+export function unwrapValue(raw: unknown): unknown {
+  if (
+    raw != null &&
+    typeof raw === "object" &&
+    !Array.isArray(raw) &&
+    Object.keys(raw as object).length === 1 &&
+    "v" in (raw as object)
+  ) {
+    return (raw as { v: unknown }).v;
+  }
+  return raw;
+}
+
 export function listFields() {
   return apiFetch<CustomField[]>("/v1/fields");
 }

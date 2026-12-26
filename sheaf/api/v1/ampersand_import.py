@@ -14,8 +14,9 @@ from sheaf.auth.dependencies import get_current_user
 from sheaf.database import get_db
 from sheaf.models.user import User
 from sheaf.schemas.ampersand_import import AmpersandPreviewSummary
-from sheaf.services.ampersand_import import preview
+from sheaf.services.ampersand_import import describe_members, preview
 from sheaf.services.front_retention import front_retention_preview_warning
+from sheaf.services.import_match_preview import preview_member_matches
 from sheaf.services.import_parsing import ImportPayloadError, safe_json_loads_async
 
 router = APIRouter(prefix="/import", tags=["import"])
@@ -56,4 +57,7 @@ async def preview_import(
     )
     if retention_warning:
         summary.limit_warnings.append(retention_warning)
+    summary.member_matches = await preview_member_matches(
+        db, user.id, describe_members(data)
+    )
     return summary

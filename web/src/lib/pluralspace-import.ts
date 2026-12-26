@@ -6,10 +6,9 @@
  * /v1/imports/file endpoint (createFileImport in lib/imports.ts).
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface PluralspacePreviewMember {
-  id: string;
-  name: string;
+export interface PluralspacePreviewMember extends ImportPreviewMember {
   is_custom_front: boolean;
   is_archived: boolean;
   has_avatar: boolean;
@@ -34,6 +33,7 @@ export interface PluralspacePreviewSummary {
   thought_count: number;
   media_file_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImport(file: File): Promise<PluralspacePreviewSummary> {

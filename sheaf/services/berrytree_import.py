@@ -82,9 +82,11 @@ from sheaf.services.import_dedup import (
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_parsing import sanitize_external_avatar_url
 from sheaf.services.member_defaults import default_fronting_private
 from sheaf.services.member_limits import enforce_import_member_cap
@@ -489,6 +491,56 @@ def _distinct_field_count(data: dict) -> int:
     return len(names)
 
 
+def describe_member(bt_m: dict) -> IncomingMember:
+    """What the match planner is told about one BerryTree member record.
+
+    A member with `counts_toward_headcount: false` is a custom front here,
+    as it is when the row is built.
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = clamp_str(_nonempty(bt_m.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_nonempty(bt_m.get("id")),
+        name_hash=blind_index(name),
+        is_custom_front=bt_m.get("counts_toward_headcount") is False,
+        refs=[
+            source_ref(APP_BERRYTREE, "members", bt_m.get("id"), bt_m.get("user_id"))
+        ],
+    )
+
+
+def describe_custom_front(bt_cf: dict) -> IncomingMember:
+    """As `describe_member`, for a custom status that becomes a custom front."""
+    name = clamp_str(_nonempty(bt_cf.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_nonempty(bt_cf.get("id")),
+        name_hash=blind_index(name),
+        is_custom_front=True,
+        refs=[
+            source_ref(
+                APP_BERRYTREE, "custom_statuses", bt_cf.get("id"), bt_cf.get("user_id")
+            )
+        ],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """The members and custom fronts a default import brings in, for the
+    match planner. Templates are left out, as they are from the import
+    unless asked for."""
+    _, custom_fronts = _split_custom_statuses(data)
+    return [
+        *(
+            describe_member(m)
+            for m in _collection(data, "members")
+            if not _is_template(m)
+        ),
+        *(describe_custom_front(cf) for cf in custom_fronts),
+    ]
+
+
 def preview(data: dict) -> BTPreviewSummary:
     """Parse BerryTree export JSON and return a summary for the user."""
     members = _collection(data, "members")
@@ -511,6 +563,12 @@ def preview(data: dict) -> BTPreviewSummary:
             BTPreviewMember(
                 id=_nonempty(m.get("id")) or "",
                 name=_nonempty(m.get("name")) or "unnamed",
+                **member_details(
+                    display_name=m.get("display_name"),
+                    pronouns=m.get("pronouns"),
+                    color=_normalize_color(m.get("color")),
+                    description=m.get("description"),
+                ),
             )
             for m in real_members
         ],
@@ -520,6 +578,10 @@ def preview(data: dict) -> BTPreviewSummary:
             BTPreviewCustomFront(
                 id=_nonempty(cf.get("id")) or "",
                 name=_nonempty(cf.get("name")) or "unnamed",
+                **member_details(
+                    color=_normalize_color(cf.get("color")),
+                    description=cf.get("description"),
+                ),
             )
             for cf in custom_fronts
         ],
@@ -684,15 +746,7 @@ async def run_import(
             # action, and the timestamp is only used for ordering.
             member.archived_at = datetime.now(UTC)
         member_candidates.append((member, bt_id))
-        incoming.append(
-            IncomingMember.of(
-                member,
-                key=bt_id,
-                refs=[
-                    source_ref(APP_BERRYTREE, "members", bt_id, bt_m.get("user_id"))
-                ],
-            )
-        )
+        incoming.append(describe_member(bt_m))
 
     # --- Custom statuses -> custom fronts ---
     fronting_types, bt_custom_fronts = _split_custom_statuses(data)
@@ -739,26 +793,16 @@ async def run_import(
             if created:
                 member.created_at = created
             custom_front_candidates.append((member, bt_id))
-            incoming.append(
-                IncomingMember.of(
-                    member,
-                    key=bt_id,
-                    refs=[
-                        source_ref(
-                            APP_BERRYTREE,
-                            "custom_statuses",
-                            bt_id,
-                            bt_cf.get("user_id"),
-                        )
-                    ],
-                )
-            )
+            incoming.append(describe_custom_front(bt_cf))
 
     # Match against the existing roster, then hard-fail before writing
     # anything if the NEW rows would blow the tier cap.
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        incoming, index=index, strategy=options.conflict_strategy
+        incoming,
+        index=index,
+        strategy=options.conflict_strategy,
+        decisions=options.member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
     member_entries = plan.entries[: len(member_candidates)]
@@ -793,6 +837,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "BerryTree")
             db.add(resolution.member)
             result.members_imported += 1
         elif resolution.disposition == "updated":
@@ -818,6 +864,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "BerryTree")
             db.add(resolution.member)
             result.custom_fronts_imported += 1
         elif resolution.disposition == "updated":

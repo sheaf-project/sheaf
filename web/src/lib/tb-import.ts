@@ -5,17 +5,16 @@
  * runner). What's left here is the synchronous preview step.
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface TBPreviewMember {
-  id: string;
-  name: string;
-}
+export type TBPreviewMember = ImportPreviewMember;
 
 export interface TBPreviewSummary {
   member_count: number;
   members: TBPreviewMember[];
   group_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImport(file: File): Promise<TBPreviewSummary> {

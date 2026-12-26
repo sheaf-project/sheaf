@@ -89,12 +89,14 @@ from __future__ import annotations
 
 import enum
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import cached_property
+from typing import Literal
 
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -110,6 +112,7 @@ from sheaf.models.member import Member
 from sheaf.models.member_source_ref import MemberSourceRef, MemberSourceRefOrigin
 from sheaf.models.pending_action import PendingActionType
 from sheaf.models.system import PrivacyLevel, System
+from sheaf.services.import_parsing import ImportPayloadError
 from sheaf.services.sharing import (
     member_privacy_raise_exposes,
     view_serves_all_public_members,
@@ -120,6 +123,58 @@ class ImportConflictStrategy(enum.StrEnum):
     CREATE = "create"
     SKIP = "skip"
     UPDATE = "update"
+    # Like UPDATE, but only into fields the matched member has left empty.
+    FILL = "fill"
+
+
+class MemberFieldPolicy(enum.StrEnum):
+    """What happens to a matched member's own details. Its history is
+    attached under all three."""
+
+    KEEP = "keep"
+    FILL = "fill"
+    OVERWRITE = "overwrite"
+
+
+# What each strategy does to a member it matched. CREATE never matches by
+# itself; it is here for a record the owner linked by hand under it, which
+# is as much "leave them alone" as a link can be.
+_POLICY_FOR_STRATEGY = {
+    ImportConflictStrategy.SKIP: MemberFieldPolicy.KEEP,
+    ImportConflictStrategy.CREATE: MemberFieldPolicy.KEEP,
+    ImportConflictStrategy.FILL: MemberFieldPolicy.FILL,
+    ImportConflictStrategy.UPDATE: MemberFieldPolicy.OVERWRITE,
+}
+
+
+class MemberResolution(BaseModel):
+    """The owner's decision about one record in the file.
+
+    Sent with the import as `options.member_resolutions`, keyed by the
+    record's id in the file (the same id `member_ids` uses). It outranks
+    every rule the planner has: this is the person whose members they are
+    saying which one this is.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # "new": a new member, whatever it might have matched.
+    # "link": the existing member `target_member_id`.
+    action: Literal["new", "link"]
+    target_member_id: uuid.UUID | None = None
+    # For a link: what to do with the member's own details. Defaults to
+    # what `conflict_strategy` says.
+    fields: MemberFieldPolicy | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> MemberResolution:
+        if self.action == "link" and self.target_member_id is None:
+            raise ValueError("a link needs target_member_id")
+        if self.action == "new" and (
+            self.target_member_id is not None or self.fields is not None
+        ):
+            raise ValueError("a new member takes no target_member_id or fields")
+        return self
 
 
 # Plaintext fields every importer always sets on a new Member, so UPDATE
@@ -195,6 +250,14 @@ _REF_VALUE_MAX = 128  # source id, account id
 # jobs, as they are everywhere else.
 current_import_job_id: ContextVar[uuid.UUID | None] = ContextVar(
     "current_import_job_id", default=None
+)
+
+# Where a run notes each record it matched to an existing member or could
+# not settle, for the job report. The runner installs a list before a
+# handler and turns what it finds there into events afterwards. Member ids
+# only, never names: the event log is plaintext.
+import_match_report: ContextVar[list[dict] | None] = ContextVar(
+    "import_match_report", default=None
 )
 
 
@@ -379,8 +442,12 @@ class MemberMatchIndex:
     holders: dict[str, list[_Holder]] = field(default_factory=dict)
     # member id -> (app, collection, account_hash) of each ref it holds.
     held_in: dict[uuid.UUID, list[tuple[str, str, str]]] = field(default_factory=dict)
-    # Exact (ref_hash, account_hash) pairs already stored, for the writer.
-    stored: set[tuple[str, str]] = field(default_factory=set)
+    # Exact (ref_hash, account_hash) pairs already stored, for the writer,
+    # each with its row when there is one to hand (so a decision can move
+    # it to another member).
+    stored: dict[tuple[str, str], MemberSourceRef | None] = field(
+        default_factory=dict
+    )
     pending_delete: set[uuid.UUID] = field(default_factory=set)
 
     # Memoised answer to "does this system publish every public member right
@@ -420,9 +487,10 @@ class MemberMatchIndex:
         ref_hash: str,
         account_hash: str,
         origin: str,
+        row: MemberSourceRef | None = None,
     ) -> None:
         self._hold(member, app, collection, ref_hash, account_hash, origin)
-        self.stored.add((ref_hash, account_hash))
+        self.stored[(ref_hash, account_hash)] = row
 
     def _hold(
         self,
@@ -437,6 +505,33 @@ class MemberMatchIndex:
             _Holder(member, account_hash, origin)
         )
         self.held_in.setdefault(member.id, []).append((app, collection, account_hash))
+
+    def move_ref(self, ref: SourceRef, member: Member) -> bool:
+        """Hand a stored ref to `member`, when somebody else holds it.
+
+        For a decision only: the owner has said this record is `member`, so
+        the id that names the record goes with it, and the next import finds
+        the member they chose instead of proposing the old one again.
+        Returns whether anything moved.
+        """
+        row = self.stored.get(ref.key)
+        if row is None or row.member_id == member.id:
+            return False
+        previous = row.member_id
+        row.member_id = member.id
+        mine = (ref.app, ref.collection, ref.account_hash)
+        for holder in self.holders.get(ref.ref_hash, []):
+            if (
+                holder.member.id == previous
+                and holder.account_hash == ref.account_hash
+                and holder.origin
+            ):
+                holder.member = member
+        held = self.held_in.get(previous, [])
+        if mine in held:
+            held.remove(mine)
+        self.held_in.setdefault(member.id, []).append(mine)
+        return True
 
     def has_stored(self, ref: SourceRef, member: Member) -> bool:
         """Whether writing `ref` for `member` would add nothing: somebody
@@ -475,6 +570,7 @@ async def load_member_match_index(db: AsyncSession, system: System) -> MemberMat
             ref_hash=ref.ref_hash,
             account_hash=ref.account_hash,
             origin=ref.origin,
+            row=ref,
         )
     index.pending_delete = set(
         await pending_finalize_after_by_target(
@@ -486,6 +582,8 @@ async def load_member_match_index(db: AsyncSession, system: System) -> MemberMat
 
 # --- The plan ------------------------------------------------------------------
 
+# The owner said so (`options.member_resolutions`).
+EVIDENCE_DECISION = "decision"
 EVIDENCE_IDENTITY = "identity"
 EVIDENCE_CROSS_REFERENCE = "cross_reference"
 EVIDENCE_NAME = "name"
@@ -519,6 +617,8 @@ class PlanEntry:
     # Set when this record repeats an earlier one's id: it is that record
     # again, and resolves to whatever that one resolved to.
     repeats: PlanEntry | None = None
+    # The owner's field policy for this record, when they gave one.
+    fields: MemberFieldPolicy | None = None
     # Filled in by `resolve_member`: the row this record ended up as.
     resolved: Member | None = None
 
@@ -531,6 +631,8 @@ class PlanEntry:
 class MatchPlan:
     incoming: list[IncomingMember]
     entries: list[PlanEntry]
+    # Decisions sent for ids that are not in the file (or not selected).
+    unused_decisions: int = 0
 
     @property
     def new_count(self) -> int:
@@ -563,10 +665,9 @@ class MatchPlan:
         by_name = ids((REASON_NAME_SHARED_IN_FILE, REASON_NAME_SHARED_IN_SYSTEM))
         if by_name:
             lines.append(
-                f"{len(by_name)} imported member(s) share a name with a member "
-                "you already have, and the name could not tell them apart "
-                "because more than one member uses it. They were added as new "
-                f"members rather than guessed at (ids {listed(by_name)}). "
+                f"{len(by_name)} imported member(s) share a name with members "
+                "you already have, and it wasn't clear which was which, so "
+                f"they were added as new members (ids {listed(by_name)}). "
                 "Nothing was merged or removed. If an earlier import combined "
                 "same-named members into one, that member still has the "
                 "history it was given then."
@@ -585,6 +686,11 @@ class MatchPlan:
             lines.append(
                 f"{repeated} record(s) in the file repeat the id of an earlier "
                 "record and were treated as that same member."
+            )
+        if self.unused_decisions:
+            lines.append(
+                f"{self.unused_decisions} decision(s) were for members that "
+                "are not in this import, and were ignored."
             )
         return lines
 
@@ -676,25 +782,64 @@ def plan_member_matches(
     *,
     index: MemberMatchIndex,
     strategy: ImportConflictStrategy,
+    decisions: Mapping[str, MemberResolution] | None = None,
 ) -> MatchPlan:
     """Decide, for every record in the file, which member it is.
 
     Pure: reads the index, writes nothing. See the module docstring for the
     rules and the reasoning; the passes below are those rules in order.
+
+    `decisions` are the owner's own, keyed by record id, and come first.
+    One that cannot be honoured (the member it names is not in this system)
+    raises ImportPayloadError: the import must not quietly do something
+    other than what was asked, and at this point nothing has been written.
     """
     entries = [PlanEntry(key=inc.key) for inc in incoming]
     plan = MatchPlan(incoming=incoming, entries=entries)
-    if strategy == ImportConflictStrategy.CREATE:
-        return plan
 
     # Members a guess has already been spent on.
     claimed: set[uuid.UUID] = set()
+
+    # Pass 0: what the owner said. Applies under every strategy, `create`
+    # included.
+    decided: set[int] = set()
+    if decisions:
+        used: set[str] = set()
+        for position, (inc, entry) in enumerate(zip(incoming, entries, strict=True)):
+            decision = decisions.get(inc.key) if inc.key else None
+            # A key the file repeats is decided once, for its first record.
+            if decision is None or inc.key in used:
+                continue
+            used.add(inc.key)
+            decided.add(position)
+            entry.evidence = EVIDENCE_DECISION
+            if decision.action == "link":
+                target = index.members.get(decision.target_member_id)
+                if target is None:
+                    # Gone since the preview, or never this system's: the two
+                    # are deliberately indistinguishable from here.
+                    raise ImportPayloadError(
+                        "One of the members chosen in the review is no longer "
+                        "in your system. Your members changed since the "
+                        "preview; review the import again."
+                    )
+                entry.target = target
+                entry.fields = decision.fields
+                claimed.add(target.id)
+        plan.unused_decisions = len(set(decisions) - used)
+
+    if strategy == ImportConflictStrategy.CREATE:
+        return plan
 
     # Pass 1: identity. Not subject to claims - a member that holds two of
     # the file's ids was given both by an earlier decision, and both records
     # are it.
     seen: dict[tuple[str, str], int] = {}
     for position, (inc, entry) in enumerate(zip(incoming, entries, strict=True)):
+        if position in decided:
+            for ref in inc.refs:
+                seen.setdefault(ref.key, position)
+            continue
         earlier = next((seen[r.key] for r in inc.refs if r.key in seen), None)
         if earlier is not None:
             entry.repeats = entries[earlier]
@@ -721,7 +866,7 @@ def plan_member_matches(
         return [
             position
             for position, entry in enumerate(entries)
-            if entry.is_new and entry.reason is None
+            if entry.is_new and entry.reason is None and position not in decided
         ]
 
     def available(member: Member) -> bool:
@@ -783,6 +928,10 @@ def plan_member_matches(
 class Resolution:
     member: Member
     disposition: str  # "created" | "skipped" | "updated"
+    # True when "updated" was the fill policy: only fields the member had
+    # left empty were written. An importer that sets fields of its own after
+    # the fact (images restored from the file) has to hold to the same rule.
+    filled: bool = False
     # The member's id when the import declined to give them the `public` level
     # the file asked for - either UPDATE declining to raise a matched member, or
     # CREATE declining to insert a new one already public under a view that
@@ -929,6 +1078,65 @@ def _apply_update(
             )
 
 
+def _apply_fill(existing: Member, candidate: Member) -> None:
+    """Give the existing member what the file has for fields it left empty.
+
+    The name is never touched (it is not empty) and neither is privacy:
+    filling in blanks must not be a way to change who can see someone.
+    """
+    for fld in _OVERWRITE_IF_SET:
+        if getattr(existing, fld, None) in (None, ""):
+            val = getattr(candidate, fld, None)
+            if val is not None:
+                setattr(existing, fld, val)
+    for fld, aad_for in _ENCRYPTED_IF_SET.items():
+        if getattr(existing, fld, None) is None:
+            val = getattr(candidate, fld, None)
+            if val is not None:
+                setattr(
+                    existing,
+                    fld,
+                    _rebind(val, aad_for(candidate.id), aad_for(existing.id)),
+                )
+
+
+async def _keep_outgoing_bio(
+    db: AsyncSession, system: System, existing: Member, candidate: Member
+) -> None:
+    """Save the description an overwrite is about to replace, as a revision.
+
+    The same capture a bio edit through the API makes, so an import that
+    replaces a description leaves it recoverable from the member's history
+    instead of gone. Nothing is captured when there was no description, or
+    the file's is the same.
+    """
+    if existing.description is None or candidate.description is None:
+        return
+    outgoing = decrypt(existing.description, aad=member_description_aad(existing.id))
+    incoming = decrypt(
+        candidate.description, aad=member_description_aad(candidate.id)
+    )
+    if outgoing == incoming:
+        return
+    # Lazy: journals pulls in the fronting and retention services.
+    from sheaf.models.content_revision import ContentRevisionTarget
+    from sheaf.models.user import User
+    from sheaf.services.journals import capture_revision
+
+    user = await db.get(User, system.user_id)
+    if user is None:
+        return
+    await capture_revision(
+        db=db,
+        target_type=ContentRevisionTarget.MEMBER_BIO,
+        target_id=existing.id,
+        user=user,
+        system_id=system.id,
+        title=None,
+        body=outgoing,
+    )
+
+
 async def _resolve_created(
     candidate: Member,
     *,
@@ -997,8 +1205,12 @@ async def _resolve(
     existing = entry.target
     if existing is None:
         return await _resolve_created(candidate, index=index, db=db, system=system)
-    if strategy == ImportConflictStrategy.SKIP:
+    policy = entry.fields or _POLICY_FOR_STRATEGY[strategy]
+    if policy == MemberFieldPolicy.KEEP:
         return Resolution(existing, "skipped")
+    if policy == MemberFieldPolicy.FILL:
+        _apply_fill(existing, candidate)
+        return Resolution(existing, "updated", filled=True)
     # Lock and re-read the matched row before evaluating (and possibly applying)
     # a privacy raise. The match index is a snapshot taken at job start; between
     # then and now the owner may have taken this member private in a concurrent
@@ -1015,6 +1227,7 @@ async def _resolve(
     ):
         await db.refresh(existing, ["privacy"], with_for_update=True)
     exposes = await _privacy_raise_exposes(db, system, existing, candidate)
+    await _keep_outgoing_bio(db, system, existing, candidate)
     _apply_update(existing, candidate, apply_privacy=not exposes)
     return Resolution(
         existing,
@@ -1045,11 +1258,33 @@ def record_source_refs(
     repeats an id.
     """
     job_id = current_import_job_id.get()
+    report = import_match_report.get()
     added = 0
     for inc, entry in zip(plan.incoming, plan.entries, strict=True):
         member = entry.resolved
         if member is None or entry.repeats is not None:
             continue
+        if report is not None and (
+            entry.target is not None or entry.needs_decision
+        ):
+            report.append(
+                {
+                    # The file's own id for the record. Cut to the length an
+                    # id may have, so a crafted file cannot bloat the log
+                    # one event at a time.
+                    "record_ref": inc.key[:_REF_VALUE_MAX] or None,
+                    "member_id": str(member.id),
+                    "matched": entry.target is not None,
+                    "evidence": entry.evidence,
+                    "reason": entry.reason,
+                }
+            )
+        if entry.evidence == EVIDENCE_DECISION:
+            # The owner said which member this record is, so the ids that
+            # name the record follow it, away from whoever held them.
+            for ref in inc.refs:
+                if _own_id(ref, index) is None:
+                    index.move_ref(ref, member)
         wanted = [
             *((ref, MemberSourceRefOrigin.IMPORT) for ref in inc.refs),
             *((ref, MemberSourceRefOrigin.CARRIED) for ref in inc.cross_refs),
@@ -1064,28 +1299,27 @@ def record_source_refs(
             restored = (
                 {"created_at": ref.recorded_at} if ref.recorded_at is not None else {}
             )
-            db.add(
-                MemberSourceRef(
-                    id=row_id,
-                    system_id=system.id,
-                    member_id=member.id,
-                    app=ref.app,
-                    collection=ref.collection,
-                    ref_hash=ref.ref_hash,
-                    account_hash=ref.account_hash,
-                    source_id=encrypt(
-                        ref.source_id, aad=member_source_ref_source_id_aad(row_id)
-                    ),
-                    account=(
-                        encrypt(ref.account, aad=member_source_ref_account_aad(row_id))
-                        if ref.account
-                        else None
-                    ),
-                    origin=origin.value,
-                    import_job_id=job_id,
-                    **restored,
-                )
+            row = MemberSourceRef(
+                id=row_id,
+                system_id=system.id,
+                member_id=member.id,
+                app=ref.app,
+                collection=ref.collection,
+                ref_hash=ref.ref_hash,
+                account_hash=ref.account_hash,
+                source_id=encrypt(
+                    ref.source_id, aad=member_source_ref_source_id_aad(row_id)
+                ),
+                account=(
+                    encrypt(ref.account, aad=member_source_ref_account_aad(row_id))
+                    if ref.account
+                    else None
+                ),
+                origin=origin.value,
+                import_job_id=job_id,
+                **restored,
             )
+            db.add(row)
             index.add_ref(
                 member,
                 app=ref.app,
@@ -1093,6 +1327,31 @@ def record_source_refs(
                 ref_hash=ref.ref_hash,
                 account_hash=ref.account_hash,
                 origin=origin.value,
+                row=row,
             )
             added += 1
     return added
+
+
+# The longest a member note can be (schemas/member.py). The provenance line
+# is dropped rather than pushing a note past it.
+_NOTE_MAX = 5000
+
+
+def stamp_provenance(member: Member, app_label: str) -> None:
+    """Add "Imported from <app> on <date>." to a member an import created.
+
+    A plain line in the member's own note, so where they came from is
+    visible on the member without opening anything else. For members an
+    import from ANOTHER app created, and only those: a member that was
+    matched keeps its note as it is, and a Sheaf backup must restore notes
+    exactly as they were written.
+    """
+    line = f"Imported from {app_label} on {datetime.now(UTC).date().isoformat()}."
+    if member.note is None:
+        member.note = encrypt(line, aad=member_note_aad(member.id))
+        return
+    current = decrypt(member.note, aad=member_note_aad(member.id))
+    combined = f"{current.rstrip()}\n\n{line}"
+    if len(combined) <= _NOTE_MAX:
+        member.note = encrypt(combined, aad=member_note_aad(member.id))

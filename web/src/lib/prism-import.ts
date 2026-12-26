@@ -8,13 +8,11 @@
  * `credential` form field (see createFileImport in lib/imports.ts).
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface PrismPreviewMember {
-  id: string;
-  name: string;
+export interface PrismPreviewMember extends ImportPreviewMember {
   is_archived: boolean;
   has_avatar: boolean;
-  pluralkit_id: string | null;
 }
 
 export interface PrismPreviewSummary {
@@ -39,6 +37,7 @@ export interface PrismPreviewSummary {
   media_attachment_count: number;
   media_blob_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImport(
