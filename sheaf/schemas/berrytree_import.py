@@ -2,6 +2,12 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import (
+    ImportPreviewMember,
+    MemberMatchPreview,
+    MemberResolutions,
+    ProvenanceNote,
+)
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -13,6 +19,8 @@ class BTImportOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    provenance_note: ProvenanceNote = True
     system_profile: bool = True
     member_ids: list[str] | None = Field(
         None, max_length=10_000, description="BerryTree member IDs to import. None = all."
@@ -30,14 +38,12 @@ class BTImportOptions(BaseModel):
     templates: bool = False
 
 
-class BTPreviewMember(BaseModel):
-    id: str
-    name: str
+class BTPreviewMember(ImportPreviewMember):
+    pass
 
 
-class BTPreviewCustomFront(BaseModel):
-    id: str
-    name: str
+class BTPreviewCustomFront(ImportPreviewMember):
+    pass
 
 
 class BTUnsupportedSection(BaseModel):
@@ -80,6 +86,9 @@ class BTPreviewSummary(BaseModel):
     # content, so the runner logs the count alone.
     export_errors: list[str] = []
     limit_warnings: list[str] = []
+    # What the import would do with each member as things stand, for the
+    # review step. Filled in by the preview endpoint, which knows the roster.
+    member_matches: list[MemberMatchPreview] = []
 
 
 class BTImportResult(BaseModel):

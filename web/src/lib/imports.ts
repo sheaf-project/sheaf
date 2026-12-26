@@ -33,7 +33,71 @@ export interface ImportJobEvent {
   stage: string;
   message: string;
   record_ref?: string | null;
+  /** On `stage: "member_match"` events: the member the record ended up as. */
+  member_id?: string;
+  /** Whether that member already existed (matched) or was added as new. */
+  matched?: boolean;
+  evidence?: MemberMatchEvidence | "decision";
+  reason?: MemberMatchReason | null;
 }
+
+export type MemberMatchEvidence =
+  | "identity"
+  | "cross_reference"
+  | "name"
+  | "none";
+
+export type MemberMatchReason =
+  | "name_shared_in_file"
+  | "name_shared_in_system"
+  | "same_id_other_account";
+
+/**
+ * One member in the file, as every preview lists it: its id and name, plus a
+ * few details for telling the file's members apart in the review step.
+ *
+ * The details are what the file says, cut short by the server. `description`
+ * is a plain-text excerpt and must be shown as text, never rendered as
+ * markdown: it is quoted from an uploaded file.
+ */
+export interface ImportPreviewMember {
+  id: string;
+  name: string;
+  display_name?: string | null;
+  pronouns?: string | null;
+  /** "#rrggbb", validated by the server, or null. */
+  color?: string | null;
+  pluralkit_id?: string | null;
+  description?: string | null;
+}
+
+/**
+ * What an import would do with one member in the file, as the roster stands
+ * at preview time. Every preview returns one per member that has an id.
+ */
+export interface MemberMatch {
+  /** The member's id in the file. The key for `member_resolutions`. */
+  key: string;
+  action: "new" | "link";
+  target_member_id: string | null;
+  evidence: MemberMatchEvidence;
+  /** Added as new only because the evidence could not choose between
+   *  members. The owner can. */
+  needs_decision: boolean;
+  reason: MemberMatchReason | null;
+  candidates: string[];
+}
+
+/** One entry of `options.member_resolutions`. */
+export type MemberResolution =
+  | { action: "new" }
+  | { action: "link"; target_member_id: string };
+
+/**
+ * What happens to the details of a member the import matched. Their history
+ * is attached under all three. Sent as `options.conflict_strategy`.
+ */
+export type MemberFieldPolicy = "skip" | "fill" | "update";
 
 export interface ImportJob {
   id: string;

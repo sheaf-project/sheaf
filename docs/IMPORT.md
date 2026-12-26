@@ -26,9 +26,11 @@ source to pick.
 ## How an import runs
 
 1. **Preview.** The file is parsed and summarised without touching your system: counts of
-   what was found, and warnings for anything that will be deduplicated, shortened, or
-   capped. The PluralKit preview also reports the earliest and latest switch timestamps, so
-   you can decide whether you want front history at all.
+   what was found, warnings for anything that will be shortened or capped, and for every
+   member in the file, which of your members it would be matched to (see
+   [Reviewing the matches](#reviewing-the-matches)). The PluralKit preview also reports the
+   earliest and latest switch timestamps, so you can decide whether you want front history
+   at all.
 2. **Queue.** Committing creates an import *job* and returns immediately. Imports run in a
    background runner, so a large file does not hold a request open and closing the tab does
    not cancel it.
@@ -82,13 +84,17 @@ adds new members rather than guess which is which, and the job report lists them
 
 Two members in one file are always two members, even when they share a name.
 
-What happens to a matched member depends on the conflict option:
+What happens to a matched member depends on the conflict option. In the web app this is
+the "For members you already have" choice:
 
 | Option | A matched member | A member with no match |
 | --- | --- | --- |
-| `skip` (default) | Left exactly as they are, avatar and banner included. The file's history (fronts, group memberships, tags, field values, journals) is attached to them. | Created |
-| `update` | The details in the file replace theirs; anything the file does not have is left alone. History is attached. | Created |
-| `create` | Not looked for. | Every member in the file is created |
+| `skip` (default): keep my details | Left exactly as they are, avatar and banner included. The file's history (fronts, group memberships, tags, field values, journals) is attached to them. | Created |
+| `fill`: fill in anything I've left blank | Fields that are empty get the file's value. Nothing already filled in is replaced, the name included, and privacy is never changed. History is attached. | Created |
+| `update`: replace my details | The details in the file replace theirs; anything the file does not have is left alone. A description that gets replaced is kept in the member's revision history. History is attached. | Created |
+| `create` (API only) | Not looked for. | Every member in the file is created |
+
+Nothing is deleted by an import, under any of them.
 
 A few specifics:
 
@@ -105,6 +111,92 @@ app reading a PluralPort export) can still recognise your members by them.
 
 Only one import runs at a time for a given system; a second one queued alongside waits
 for the first to finish.
+
+### Reviewing the matches
+
+The preview lists every member in the file with what would happen to it, in three groups:
+
+- **Needs a decision.** The name is shared and nothing else could tell the members apart.
+  These are set to come in as new members; pick the member each one is if you know better.
+- **Already yours.** Matched to one of your members, with the reason: imported from the
+  same place before, known by the same id in another app, or the same name.
+- **New.** No match.
+
+Any row can be changed: point it at a different member, or make it a new one. Your choice
+outranks every rule above, and it sticks. If you say a member the import recognised by id
+is somebody new, that id goes with the new member, so the next import proposes them
+instead of asking again. You can also untick members to leave them out.
+
+Two members who share a name need more than the name to tell apart, so both sides of
+every row can be looked at. Each member in the file shows its display name, pronouns and
+colour beside its name, and the eye button next to it opens the rest of what the file says
+about it. Each of your own members shows its avatar and display name, and its eye button
+opens the member's profile in a popup: the same profile as on the Members page, without
+the actions that edit or leave the page, so the import you are in the middle of stays as
+it is.
+
+What is shown for a member in the file is limited on purpose. The description is the
+first couple of hundred characters as plain text, never rendered, so an image embedded in
+it is not fetched; and pictures in the file are not shown at all until they are imported.
+
+Over the API, each entry in a preview's `members` (and `custom_fronts`, where a source
+lists those separately) carries those details as optional fields next to `id` and `name`:
+`display_name`, `pronouns`, `color` (always `#rrggbb` or null), `pluralkit_id` and
+`description` (the plain-text excerpt). A client must show `description` as text.
+
+The preview response carries the matching itself as `member_matches`, one entry per member
+that has an id:
+
+```json
+{
+  "key": "5f1c...",
+  "action": "link",
+  "target_member_id": "0193...",
+  "evidence": "identity",
+  "needs_decision": false,
+  "reason": null,
+  "candidates": []
+}
+```
+
+`key` is the member's id in the file (the same id `member_ids` takes). `evidence` is
+`identity`, `cross_reference`, `name` or `none`. When `needs_decision` is true, `reason`
+says why (`name_shared_in_file`, `name_shared_in_system`, `same_id_other_account`) and
+`candidates` lists the members it might be. Your members are named by id only.
+
+Decisions go back in the import's `options`, keyed the same way:
+
+```json
+{
+  "conflict_strategy": "skip",
+  "member_resolutions": {
+    "5f1d...": {"action": "link", "target_member_id": "0193...", "fields": "overwrite"},
+    "5f1e...": {"action": "new"}
+  }
+}
+```
+
+`fields` is optional and overrides the conflict option for that one member (`keep`,
+`fill` or `overwrite`). Members with no entry are matched by the rules above when the
+import runs. A preview is a proposal, not a promise: if a member you linked to has been
+deleted by the time the import runs, the import fails before writing anything and asks
+you to review again. A decision for a member that is not in the file is ignored, with a
+note in the report.
+
+### Where a new member came from
+
+A member created by an import from another app gets a line in its note: "Imported from
+Simply Plural on 2026-12-02." Turn it off with the checkbox in the web app, or
+`"provenance_note": false` in the options. It is never added to members you already had,
+and never for a Sheaf export, which restores notes exactly as they were written.
+
+### In the report
+
+A finished import lists the members it matched to ones you already had, and any it added
+as new because it could not tell which member they were. Over the API these are events
+with `stage: "member_match"`, each carrying `member_id`, `matched`, `evidence` and
+`reason`. Members are referred to by id throughout the report; the web app shows their
+names, each one a link that opens that member.
 
 ---
 
@@ -420,5 +512,15 @@ Committing goes through the job API:
 `source=openplural_file` is still accepted on `/v1/imports/file` as a deprecated alias for
 `pluralport_file`, as is `/v1/import/openplural/preview`.
 
-For the option fields each source supports, see the OpenAPI docs at `/v1/docs` on your
-instance.
+Every preview response includes `member_matches`, and every source's `options` accept
+`conflict_strategy` and `member_resolutions`; see
+[Reviewing the matches](#reviewing-the-matches). Sources other than Sheaf's own also
+accept `provenance_note`.
+
+Options are checked when the job runs, not when it is submitted, and unknown fields are
+refused. A client talking to an older instance should therefore leave out
+`member_resolutions`, `provenance_note` and the `fill` strategy unless the instance's
+`/v1/version` is new enough to know them; sending them to one that does not fails the job.
+
+For the other option fields each source supports, see the OpenAPI docs at `/v1/docs` on
+your instance.

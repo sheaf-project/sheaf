@@ -5,11 +5,9 @@
  * runner). What's left here is the synchronous preview step.
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface SheafPreviewMember {
-  id: string;
-  name: string;
-}
+export type SheafPreviewMember = ImportPreviewMember;
 
 export interface SheafPreviewSummary {
   system_name: string | null;
@@ -30,6 +28,7 @@ export interface SheafPreviewSummary {
   archive: boolean;
   image_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewSheafImport(file: File): Promise<SheafPreviewSummary> {

@@ -5,11 +5,9 @@
  * runner). What's left here is the synchronous preview step.
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface SPPreviewMember {
-  id: string;
-  name: string;
-}
+export type SPPreviewMember = ImportPreviewMember;
 
 export interface SPPreviewSummary {
   system_name: string | null;
@@ -22,6 +20,7 @@ export interface SPPreviewSummary {
   custom_field_count: number;
   note_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImport(file: File): Promise<SPPreviewSummary> {

@@ -53,9 +53,15 @@ from sheaf.services.import_content_dedup import (
     load_group_member_guard,
     normalize_front_interval,
 )
-from sheaf.services.import_dedup import ImportConflictStrategy
+from sheaf.services.import_dedup import (
+    APP_PLURALKIT,
+    ImportConflictStrategy,
+    IncomingMember,
+    source_ref,
+)
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_parsing import sanitize_external_avatar_url
 
 logger = logging.getLogger("sheaf.import.pk")
@@ -148,6 +154,13 @@ def preview(data: dict, *, switch_count_override: int | None = None) -> PKPrevie
             PKPreviewMember(
                 id=str(m.get("id") or ""),
                 name=_clean_str(m.get("name")) or "unnamed",
+                **member_details(
+                    display_name=m.get("display_name"),
+                    pronouns=m.get("pronouns"),
+                    color=_normalize_color(m.get("color")),
+                    pluralkit_id=m.get("id"),
+                    description=m.get("description"),
+                ),
             )
             for m in members
             if m.get("id")
@@ -253,6 +266,46 @@ def build_member(
         pluralkit_id=clamp_str(pk_hid, il.M_PLURALKIT_ID, report=report),
         privacy=_map_privacy(pk_m.get("privacy")),
     )
+
+
+def describe_member(pk_m: dict, pk_system: object) -> IncomingMember | None:
+    """What the match planner is told about one PK member record, or None
+    for a row `build_member` refuses (no usable name).
+
+    PluralKit names its members twice: the short id people type, and a
+    uuid that survives the short id being changed. Either identifies the
+    member. The system is named by its uuid only: its short id can be
+    changed too, and an account label that moved between two exports of one
+    system would make them look like two accounts.
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = _clean_str(pk_m.get("name"))
+    if not name:
+        return None
+    hid = _clean_str(pk_m.get("id"))
+    return IncomingMember.build(
+        key=hid,
+        name_hash=blind_index(clamp_str(name, il.M_NAME)),
+        is_custom_front=False,
+        pluralkit_id=clamp_str(hid, il.M_PLURALKIT_ID),
+        refs=[
+            source_ref(APP_PLURALKIT, "members", pk_m.get("id"), pk_system),
+            source_ref(APP_PLURALKIT, "members", pk_m.get("uuid"), pk_system),
+        ],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every member in a PK export, described for the match planner."""
+    pk_system = data.get("uuid")
+    return [
+        described
+        for pk_m in get_list(data, "members")
+        if isinstance(pk_m, dict)
+        and (described := describe_member(pk_m, pk_system)) is not None
+    ]
 
 
 # --- Groups ------------------------------------------------------------------

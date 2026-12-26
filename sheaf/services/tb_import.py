@@ -61,9 +61,11 @@ from sheaf.services.import_dedup import (
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_parsing import sanitize_external_avatar_url
 from sheaf.services.member_limits import enforce_import_member_cap
 
@@ -122,6 +124,11 @@ def preview(data: dict) -> TBPreviewSummary:
             TBPreviewMember(
                 id=_tupper_id(t) or "",
                 name=_clean_str(t.get("name")) or "unnamed",
+                # Tupperbox has no pronouns or colour to show.
+                **member_details(
+                    display_name=t.get("nick"),
+                    description=t.get("description"),
+                ),
             )
             for t in tuppers
             if _tupper_id(t) is not None
@@ -162,18 +169,14 @@ async def run_import(
             continue
         tid = _tupper_id(tupper)
         candidates.append((member, tid))
-        # A tupper id is a bare number and the export names no account, so
-        # the planner only trusts it together with the name (see
-        # import_dedup._WEAK_ID_APPS).
-        incoming.append(
-            IncomingMember.of(
-                member, key=tid, refs=[source_ref(APP_TUPPERBOX, "tuppers", tid)]
-            )
-        )
+        incoming.append(describe_tupper(tupper) or IncomingMember.of(member, key=tid))
 
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        incoming, index=index, strategy=options.conflict_strategy
+        incoming,
+        index=index,
+        strategy=options.conflict_strategy,
+        decisions=options.member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
 
@@ -199,6 +202,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "Tupperbox")
             db.add(resolution.member)
             result.members_imported += 1
         elif resolution.disposition == "updated":
@@ -248,6 +253,39 @@ async def run_import(
     # the per-system import lock held for the whole run. (This used to commit
     # for the benefit of the synchronous endpoint it was written for.)
     return result
+
+
+def describe_tupper(tupper: dict) -> IncomingMember | None:
+    """What the match planner is told about one tupper, or None for a row
+    `_build_member` refuses (no usable name).
+
+    A tupper id is a bare number and the export names no account, so the
+    planner only trusts it together with the name (see
+    import_dedup._WEAK_ID_APPS).
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = _clean_str(tupper.get("name"))
+    if not name:
+        return None
+    tid = _tupper_id(tupper)
+    return IncomingMember.build(
+        key=tid,
+        name_hash=blind_index(clamp_str(name, il.M_NAME)),
+        is_custom_front=False,
+        refs=[source_ref(APP_TUPPERBOX, "tuppers", tid)],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every tupper in an export, described for the match planner."""
+    return [
+        described
+        for tupper in _list(data, "tuppers")
+        if isinstance(tupper, dict)
+        and (described := describe_tupper(tupper)) is not None
+    ]
 
 
 # --- Members -----------------------------------------------------------------

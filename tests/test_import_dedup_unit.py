@@ -14,7 +14,11 @@ import uuid
 from types import SimpleNamespace
 
 from sheaf.crypto import decrypt, encrypt
-from sheaf.encrypted_fields import member_name_aad, member_source_ref_source_id_aad
+from sheaf.encrypted_fields import (
+    member_name_aad,
+    member_note_aad,
+    member_source_ref_source_id_aad,
+)
 from sheaf.models.member import Member
 from sheaf.models.member_source_ref import MemberSourceRef
 from sheaf.models.system import PrivacyLevel
@@ -24,6 +28,7 @@ from sheaf.services.import_dedup import (
     APP_SIMPLY_PLURAL,
     APP_TUPPERBOX,
     EVIDENCE_CROSS_REFERENCE,
+    EVIDENCE_DECISION,
     EVIDENCE_IDENTITY,
     EVIDENCE_NAME,
     EVIDENCE_NONE,
@@ -36,11 +41,13 @@ from sheaf.services.import_dedup import (
     IncomingMember,
     MatchPlan,
     MemberMatchIndex,
+    MemberResolution,
     SourceRef,
     plan_member_matches,
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 
 
@@ -963,3 +970,333 @@ async def test_the_all_public_answer_is_asked_once_per_import():
         )
     assert db.queries == 1
     assert idx.all_public_view is True
+
+
+# --- the owner's decisions --------------------------------------------------
+#
+# `options.member_resolutions`: what the person whose members these are said
+# in the review step. It outranks every rule above.
+
+
+def _link(target: Member, fields: str | None = None) -> MemberResolution:
+    return MemberResolution(action="link", target_member_id=target.id, fields=fields)
+
+
+_NEW = MemberResolution(action="new")
+
+
+def test_a_resolution_must_be_well_formed():
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        MemberResolution(action="link")
+    with pytest.raises(ValidationError):
+        MemberResolution(action="new", target_member_id=uuid.uuid4())
+    with pytest.raises(ValidationError):
+        MemberResolution(action="new", fields="fill")
+    with pytest.raises(ValidationError):
+        MemberResolution(action="merge", target_member_id=uuid.uuid4())
+    with pytest.raises(ValidationError):
+        MemberResolution(action="new", extra="nope")
+
+
+def test_a_decision_settles_a_shared_name():
+    first, second = _m("alex"), _m("alex")
+    plan = plan_member_matches(
+        [_inc(_m("alex"), key="a"), _inc(_m("alex"), key="b")],
+        index=_index(first, second),
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _link(second), "b": _link(first)},
+    )
+    assert [e.target for e in plan.entries] == [second, first]
+    assert [e.evidence for e in plan.entries] == [EVIDENCE_DECISION, EVIDENCE_DECISION]
+    assert not any(e.needs_decision for e in plan.entries)
+    assert plan.new_count == 0
+    assert plan.warnings() == []
+
+
+def test_a_decision_outranks_a_remembered_id():
+    """The owner says the member the id points at is not this record."""
+    existing = _m("alex")
+    ref = _sp("m1")
+    plan = plan_member_matches(
+        [_inc(_m("alex"), refs=[ref], key="a")],
+        index=_index(existing, held=[(existing, ref, "import")]),
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _NEW},
+    )
+    assert plan.entries[0].target is None
+    assert plan.entries[0].evidence == EVIDENCE_DECISION
+    assert plan.new_count == 1
+
+
+def test_a_decision_can_put_two_records_on_one_member():
+    """Guesses give a member to one record. The owner may give it to two."""
+    existing = _m("alex")
+    plan = plan_member_matches(
+        [_inc(_m("al"), key="a"), _inc(_m("lex"), key="b")],
+        index=_index(existing),
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _link(existing), "b": _link(existing)},
+    )
+    assert [e.target for e in plan.entries] == [existing, existing]
+
+
+def test_a_decided_member_is_not_guessed_for_another_record():
+    existing = _m("alex")
+    plan = plan_member_matches(
+        [_inc(_m("someone"), key="a"), _inc(_m("alex"), key="b")],
+        index=_index(existing),
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _link(existing)},
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[1].target is None
+
+
+def test_a_decision_for_a_member_that_is_not_there_fails_the_import():
+    """Deleted since the preview, or somebody else's: the two look the same
+    from here on purpose. Nothing has been written when this raises."""
+    import pytest
+
+    from sheaf.services.import_parsing import ImportPayloadError
+
+    gone = MemberResolution(action="link", target_member_id=uuid.uuid4())
+    with pytest.raises(ImportPayloadError, match="review the import again"):
+        plan_member_matches(
+            [_inc(_m("alex"), key="a")],
+            index=_index(_m("alex")),
+            strategy=ImportConflictStrategy.SKIP,
+            decisions={"a": gone},
+        )
+
+
+def test_decisions_for_records_not_in_the_file_are_counted_and_ignored():
+    plan = plan_member_matches(
+        [_inc(_m("alex"), key="a")],
+        index=_index(),
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _NEW, "zzz": _NEW, "yyy": _NEW},
+    )
+    assert plan.unused_decisions == 2
+    plan.entries[0].resolved = _m("alex")
+    assert any("2 decision(s)" in line for line in plan.warnings())
+
+
+def test_a_link_is_honoured_under_the_create_strategy_too():
+    """`create` matches nothing by itself. A link the owner made by hand is
+    not a match the importer made."""
+    existing = _m("alex")
+    plan = plan_member_matches(
+        [_inc(_m("alex"), key="a"), _inc(_m("alex"), key="b")],
+        index=_index(existing),
+        strategy=ImportConflictStrategy.CREATE,
+        decisions={"a": _link(existing)},
+    )
+    assert plan.entries[0].target is existing
+    assert plan.entries[1].target is None
+    assert plan.new_count == 1
+
+
+async def test_a_link_under_create_leaves_the_member_as_they_are():
+    existing = _m("alex", display_name="mine")
+    idx = _index(existing)
+    plan = plan_member_matches(
+        [_inc(_m("alex"), key="a")],
+        index=idx,
+        strategy=ImportConflictStrategy.CREATE,
+        decisions={"a": _link(existing)},
+    )
+    res = await resolve_member(
+        _m("alex", display_name="theirs"),
+        entry=plan.entries[0],
+        index=idx,
+        strategy=ImportConflictStrategy.CREATE,
+        db=_StubSession(),
+        system=_system(safeguarded=True),
+    )
+    assert res.disposition == "skipped"
+    assert existing.display_name == "mine"
+
+
+async def test_a_decisions_field_policy_overrides_the_strategy():
+    existing = _m("alex", display_name="mine", pronouns=None)
+    idx = _index(existing)
+    plan = plan_member_matches(
+        [_inc(_m("alex"), key="a")],
+        index=idx,
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _link(existing, fields="fill")},
+    )
+    res = await resolve_member(
+        _m("alex", display_name="theirs", pronouns="they/them"),
+        entry=plan.entries[0],
+        index=idx,
+        strategy=ImportConflictStrategy.SKIP,
+        db=_StubSession(),
+        system=_system(safeguarded=True),
+    )
+    assert res.disposition == "updated" and res.filled
+    assert existing.display_name == "mine"
+    assert existing.pronouns == "they/them"
+
+
+def _row_for(member: Member, ref: SourceRef) -> MemberSourceRef:
+    return MemberSourceRef(
+        id=uuid.uuid4(),
+        member_id=member.id,
+        app=ref.app,
+        collection=ref.collection,
+        ref_hash=ref.ref_hash,
+        account_hash=ref.account_hash,
+        origin="import",
+    )
+
+
+def _index_with_rows(*held: tuple[Member, SourceRef]) -> MemberMatchIndex:
+    """Like `_index`, with the stored rows attached the way a real load has
+    them, so a decision has something to move."""
+    idx = MemberMatchIndex()
+    for member in dict.fromkeys(m for m, _ in held):
+        idx.add_member(member)
+    for member, ref in held:
+        idx.add_ref(
+            member,
+            app=ref.app,
+            collection=ref.collection,
+            ref_hash=ref.ref_hash,
+            account_hash=ref.account_hash,
+            origin="import",
+            row=_row_for(member, ref),
+        )
+    return idx
+
+
+def test_a_decision_takes_the_records_id_with_it():
+    """The owner said this record is a new member, not the one that held its
+    id. The id follows the record, so the next import finds the member they
+    chose instead of proposing the old one all over again."""
+    system = _system(safeguarded=False)
+    old = _m("alex")
+    ref = _sp("m1")
+    idx = _index_with_rows((old, ref))
+    row = idx.stored[ref.key]
+    new = _m("alex")
+    idx.add_member(new)
+
+    plan = plan_member_matches(
+        [_inc(new, refs=[ref], key="a")],
+        index=idx,
+        strategy=ImportConflictStrategy.SKIP,
+        decisions={"a": _NEW},
+    )
+    plan.entries[0].resolved = new
+    assert _record(plan, idx, system) == []  # moved, not added
+    assert row.member_id == new.id
+
+    again = _plan([_inc(_m("whoever"), refs=[ref])], idx)
+    assert again.entries[0].target is new
+    assert again.entries[0].evidence == EVIDENCE_IDENTITY
+
+
+def test_a_guess_never_takes_an_id_from_its_holder():
+    """Only a decision moves a ref. `create` making a second copy does not."""
+    system = _system(safeguarded=False)
+    old = _m("alex")
+    ref = _sp("m1")
+    idx = _index_with_rows((old, ref))
+    row = idx.stored[ref.key]
+    copy = _m("alex")
+    plan = _plan([_inc(copy, refs=[ref])], idx, ImportConflictStrategy.CREATE)
+    plan.entries[0].resolved = copy
+    assert _record(plan, idx, system) == []
+    assert row.member_id == old.id
+
+
+# --- the fill policy ---------------------------------------------------------
+
+
+async def test_fill_only_writes_what_the_member_left_empty():
+    existing = _m(
+        "alex",
+        display_name="mine",
+        pronouns=None,
+        color="",
+        privacy=PrivacyLevel.PRIVATE,
+    )
+    cand = _m(
+        "alex",
+        display_name="theirs",
+        pronouns="they/them",
+        color="#112233",
+        privacy=PrivacyLevel.PUBLIC,
+    )
+    db = _StubSession(rows=[object()], all_public=True)
+    res = await _resolve(
+        cand,
+        _index(existing),
+        ImportConflictStrategy.FILL,
+        db=db,
+        system=_system(safeguarded=True),
+    )
+    assert res.disposition == "updated" and res.filled
+    assert existing.display_name == "mine"       # had a value: kept
+    assert existing.pronouns == "they/them"      # was empty: filled
+    assert existing.color == "#112233"           # empty string counts as empty
+    # Filling in blanks is never a way to change who can see someone, and
+    # so never needs to ask whether it would.
+    assert existing.privacy == PrivacyLevel.PRIVATE
+    assert res.privacy_held_member_id is None
+    assert db.queries == 0
+
+
+async def test_fill_never_renames():
+    existing = _m("alex")
+    idx = _index(existing)
+    ref = _sp("m1")
+    idx.add_ref(
+        existing,
+        app=ref.app,
+        collection=ref.collection,
+        ref_hash=ref.ref_hash,
+        account_hash=ref.account_hash,
+        origin="import",
+    )
+    await _resolve(
+        _m("a different name"),
+        idx,
+        ImportConflictStrategy.FILL,
+        db=_StubSession(),
+        system=_system(safeguarded=True),
+        refs=[ref],
+    )
+    assert existing.name_hash == "alex"
+    assert decrypt(existing.name, aad=member_name_aad(existing.id)) == "alex"
+
+
+# --- the provenance line ------------------------------------------------------
+
+
+def test_stamp_provenance_writes_a_note_where_there_is_none():
+    member = _m("alex")
+    stamp_provenance(member, "Simply Plural")
+    note = decrypt(member.note, aad=member_note_aad(member.id))
+    assert note.startswith("Imported from Simply Plural on 20")
+    assert note.endswith(".")
+
+
+def test_stamp_provenance_appends_to_a_note_the_file_brought():
+    member = _m("alex")
+    member.note = encrypt("likes tea", aad=member_note_aad(member.id))
+    stamp_provenance(member, "Prism")
+    note = decrypt(member.note, aad=member_note_aad(member.id))
+    assert note.startswith("likes tea\n\nImported from Prism on ")
+
+
+def test_stamp_provenance_never_pushes_a_note_past_its_limit():
+    member = _m("alex")
+    full = "x" * 4990
+    member.note = encrypt(full, aad=member_note_aad(member.id))
+    stamp_provenance(member, "Prism")
+    assert decrypt(member.note, aad=member_note_aad(member.id)) == full

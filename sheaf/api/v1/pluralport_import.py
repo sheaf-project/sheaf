@@ -22,6 +22,7 @@ from sheaf.auth.dependencies import get_current_user
 from sheaf.database import get_db
 from sheaf.models.user import User
 from sheaf.services.front_retention import front_retention_preview_warning
+from sheaf.services.import_match_preview import preview_member_matches
 from sheaf.services.import_parsing import ImportPayloadError
 from sheaf.services.pluralport_import import (
     inherited_lineage,
@@ -31,6 +32,7 @@ from sheaf.services.pluralport_import import (
 )
 from sheaf.services.sheaf_import import (
     SheafPreviewSummary,
+    describe_members,
     open_poll_preview_warning,
     preview,
 )
@@ -38,6 +40,17 @@ from sheaf.services.sheaf_import import (
 router = APIRouter(prefix="/import", tags=["import"])
 
 MAX_IMPORT_SIZE = 100 * 1024 * 1024  # 100MB
+
+
+async def _member_matches(db: AsyncSession, user: User, native: dict) -> list[dict]:
+    """What the import would do with each member, for the review step.
+
+    A PluralPort `id` is local to the file, so members are recognised by
+    their source_refs chain only, as they are when the import runs."""
+    matches = await preview_member_matches(
+        db, user.id, describe_members(native, own_ids=False)
+    )
+    return [m.model_dump(mode="json") for m in matches]
 
 
 def _summary_dict(p: SheafPreviewSummary) -> dict:
@@ -109,6 +122,7 @@ async def preview_pluralport_import(
                 "archive": True,
                 "image_count": len(parsed.image_keys),
                 "lineage_length": len(inherited_lineage(envelope)),
+                "member_matches": await _member_matches(db, user, parsed.data),
             }
         native, envelope = await parse_json_async(data)
         summary = preview(native)
@@ -128,6 +142,7 @@ async def preview_pluralport_import(
             "archive": False,
             "image_count": 0,
             "lineage_length": len(inherited_lineage(envelope)),
+            "member_matches": await _member_matches(db, user, native),
         }
     except ImportPayloadError as exc:
         # User-facing parse/version failures (bad JSON, bad zip, unknown

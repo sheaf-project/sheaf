@@ -19,6 +19,12 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import (
+    ImportPreviewMember,
+    MemberMatchPreview,
+    MemberResolutions,
+    ProvenanceNote,
+)
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -26,6 +32,8 @@ class PluralspaceImportOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    provenance_note: ProvenanceNote = True
     system_profile: bool = True
     member_ids: list[str] | None = None
 
@@ -42,11 +50,9 @@ class PluralspaceImportOptions(BaseModel):
     polls: bool = True
 
 
-class PluralspacePreviewMember(BaseModel):
+class PluralspacePreviewMember(ImportPreviewMember):
     model_config = ConfigDict(extra="allow")
 
-    id: str
-    name: str
     is_custom_front: bool = False
     is_archived: bool = False
     has_avatar: bool = False
@@ -81,6 +87,9 @@ class PluralspacePreviewSummary(BaseModel):
     # Business-cap predictions: fields the import would shorten/trim to the
     # schema limits, surfaced so the user can decide before enqueueing.
     limit_warnings: list[str] = Field(default_factory=list)
+    # What the import would do with each member as things stand, for the
+    # review step. Filled in by the preview endpoint, which knows the roster.
+    member_matches: list[MemberMatchPreview] = []
 
 
 class PluralspaceImportResult(BaseModel):

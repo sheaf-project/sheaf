@@ -20,11 +20,13 @@ from sheaf.auth.dependencies import get_current_user
 from sheaf.database import get_db
 from sheaf.models.user import User
 from sheaf.services.front_retention import front_retention_preview_warning
+from sheaf.services.import_match_preview import preview_member_matches
 from sheaf.services.import_parsing import ImportPayloadError, safe_json_loads_async
 from sheaf.services.sheaf_archive_import import parse_archive_async
 from sheaf.services.sheaf_archive_import import preview as archive_preview
 from sheaf.services.sheaf_import import (
     SheafPreviewSummary,
+    describe_members,
     open_poll_preview_warning,
     preview,
 )
@@ -64,6 +66,14 @@ async def _parse_json_export(data: bytes) -> dict:
             ),
         )
     return parsed
+
+
+async def _member_matches(db: AsyncSession, user: User, native: dict) -> list[dict]:
+    """What the import would do with each member, for the review step."""
+    matches = await preview_member_matches(
+        db, user.id, describe_members(native, own_ids=True)
+    )
+    return [m.model_dump(mode="json") for m in matches]
 
 
 def _summary_dict(p: SheafPreviewSummary) -> dict:
@@ -129,6 +139,7 @@ async def preview_import(
             **_summary_dict(summary),
             "archive": True,
             "image_count": image_count,
+            "member_matches": await _member_matches(db, user, parsed.data),
         }
 
     parsed_json = await _parse_json_export(data)
@@ -148,4 +159,5 @@ async def preview_import(
         **_summary_dict(summary),
         "archive": False,
         "image_count": 0,
+        "member_matches": await _member_matches(db, user, parsed_json),
     }

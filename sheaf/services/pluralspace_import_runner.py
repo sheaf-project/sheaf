@@ -62,6 +62,8 @@ async def handle_pluralspace_file(job: ImportJob, db: AsyncSession) -> None:
         conflict_strategy=options.conflict_strategy,
         system_profile=options.system_profile,
         member_ids=options.member_ids,
+        member_resolutions=options.member_resolutions,
+        provenance_note=options.provenance_note,
         custom_fronts=options.custom_fronts,
         member_avatars=options.member_avatars,
         roles_as_tags=options.roles_as_tags,
