@@ -36,6 +36,24 @@ RUN pip install --no-cache-dir uv \
  && pip uninstall -y uv \
  && rm -f /tmp/requirements.lock.txt
 
+# py-spy: sampling profiler, for attaching to a live uvicorn worker when an
+# endpoint is slow and the metrics have already ruled out the database, the
+# pool, the limiter and the network - i.e. when the remaining answer is
+# "something in Python" and only a stack sample can say which something. In
+# prod images on purpose: the 2026-12-26 tags/members slowdown was narrowed
+# to "in-process, unprofiled" and then the burst ended, because there was no
+# way to look inside the process while it was happening.
+#
+# Deliberately its own layer rather than a pyproject dependency. The locked
+# install above exists so a build cannot ship versions CI never tested, and
+# a debugging tool has no business in that dependency tree; nothing in the
+# application imports it.
+#
+# Attaching needs ptrace and this container runs as a non-root user, so if
+# `py-spy dump --pid 1` returns a permission error, the app service needs
+# `cap_add: [SYS_PTRACE]` in docker-compose.
+RUN pip install --no-cache-dir py-spy
+
 # Dev-only tools (destructive jobs for demo instances, etc.)
 # Only installed when INCLUDE_DEV_TOOLS=true. Default: not installed,
 # so production images physically cannot contain this code.
