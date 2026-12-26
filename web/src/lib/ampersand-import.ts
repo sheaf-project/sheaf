@@ -5,10 +5,17 @@
  * runner). What's left here is the synchronous preview step.
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
+
+export interface AmpersandPreviewMember extends ImportPreviewMember {
+  is_custom_front: boolean;
+}
 
 export interface AmpersandPreviewSummary {
   system_count: number;
   member_count: number;
+  /** Every member and custom front that has an id, for the review step. */
+  members: AmpersandPreviewMember[];
   custom_front_count: number;
   front_history_count: number;
   tag_count: number;
@@ -20,6 +27,7 @@ export interface AmpersandPreviewSummary {
   reminder_count: number;
   asset_count: number;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImport(

@@ -29,6 +29,7 @@ append-everything behaviour.
 
 import logging
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -132,6 +133,7 @@ from sheaf.services.import_dedup import (
     MAX_REFS_PER_RECORD,
     ImportConflictStrategy,
     IncomingMember,
+    MemberResolution,
     SourceRef,
     load_member_match_index,
     plan_member_matches,
@@ -139,6 +141,7 @@ from sheaf.services.import_dedup import (
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import (
     rewrite_internal_avatar_url,
@@ -147,6 +150,7 @@ from sheaf.services.import_image_strip import (
     rewrite_internal_image_refs_md_to_none,
 )
 from sheaf.services.import_limits import ClampReport, clamp_list, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.member_defaults import default_fronting_private
 from sheaf.services.member_limits import enforce_import_member_cap
 from sheaf.services.messages import encrypt_body
@@ -834,7 +838,19 @@ def preview(data: dict) -> SheafPreviewSummary:
     members = _as_list(data.get("members"))
     summary.member_count = len(members)
     summary.members = [
-        {"id": m.get("id", ""), "name": m.get("name", "unnamed")}
+        {
+            "id": m.get("id", ""),
+            "name": m.get("name", "unnamed"),
+            # A few details for the review step, so two members who share a
+            # name can be told apart. See member_details for the limits.
+            **member_details(
+                display_name=m.get("display_name"),
+                pronouns=m.get("pronouns"),
+                color=m.get("color"),
+                pluralkit_id=m.get("pluralkit_id"),
+                description=m.get("description"),
+            ),
+        }
         for m in members
         if isinstance(m, dict)
     ]
@@ -927,6 +943,7 @@ async def count_new_members_for_import(
     member_ids: list[str] | None = None,
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP,
     own_ids: bool = True,
+    member_resolutions: Mapping[str, MemberResolution] | None = None,
 ) -> int:
     """How many members `run_import` would CREATE for this payload.
 
@@ -940,22 +957,40 @@ async def count_new_members_for_import(
     if member_ids is not None:
         selected = set(member_ids)
         export_members = [m for m in export_members if m.get("id") in selected]
+    incoming = describe_members({**data, "members": export_members}, own_ids=own_ids)
+    index = await load_member_match_index(db, system)
+    return plan_member_matches(
+        incoming,
+        index=index,
+        strategy=conflict_strategy,
+        decisions=member_resolutions,
+    ).new_count
+
+
+def describe_members(data: dict, *, own_ids: bool = True) -> list[IncomingMember]:
+    """Every member in a Sheaf export, described for the match planner
+    without building any rows. The preview uses this, and so does the
+    archive importer's member-cap count."""
     file_system_id = _file_system_id(data)
-    incoming = [
+    members = data.get("members")
+
+    def text(value: object) -> str | None:
+        # The preview runs this over a file nothing has vetted yet, so a
+        # number or an object where a name should be must not reach a slice.
+        return value if isinstance(value, str) and value else None
+
+    return [
         _incoming_member(
             m_data,
-            name_hash=blind_index((m_data.get("name") or "unnamed")[:100]),
+            name_hash=blind_index((text(m_data.get("name")) or "unnamed")[:100]),
             is_custom_front=bool(m_data.get("is_custom_front", False)),
-            pluralkit_id=_trunc(m_data.get("pluralkit_id"), 8),
+            pluralkit_id=_trunc(text(m_data.get("pluralkit_id")), 8),
             own_ids=own_ids,
             file_system_id=file_system_id,
         )
-        for m_data in export_members
+        for m_data in (members if isinstance(members, list) else [])
+        if isinstance(m_data, dict)
     ]
-    index = await load_member_match_index(db, system)
-    return plan_member_matches(
-        incoming, index=index, strategy=conflict_strategy
-    ).new_count
 
 
 def _file_system_id(data: dict) -> str | None:
@@ -1056,6 +1091,8 @@ async def run_import(
     image_key_map: dict[str, str] | None = None,
     used_image_keys: set[str] | None = None,
     own_ids: bool = True,
+    member_resolutions: Mapping[str, MemberResolution] | None = None,
+    provenance_app: str | None = None,
 ) -> SheafImportResult:
     """Import Sheaf export data into the user's system.
 
@@ -1063,6 +1100,11 @@ async def run_import(
     the export came from, which is what lets a restore recognise members
     outright. The PluralPort path passes False: a dict translated from
     another app's file keeps that file's local ids.
+
+    `provenance_app` names the app a translated file was written by, and
+    asks for the "Imported from ..." line on members this run creates.
+    None for Sheaf's own exports, always: a restore puts notes back exactly
+    as they were written.
 
     `image_key_map` is the archive importer's old-key -> new-key map of
     re-uploaded image blobs: internal image references (avatars, markdown
@@ -1490,7 +1532,12 @@ async def run_import(
         )
 
     index = await load_member_match_index(db, system)
-    plan = plan_member_matches(incoming, index=index, strategy=conflict_strategy)
+    plan = plan_member_matches(
+        incoming,
+        index=index,
+        strategy=conflict_strategy,
+        decisions=member_resolutions,
+    )
     await enforce_import_member_cap(db, system, plan.new_count)
 
     # Per-import row caps (bomb protection). Count the rows each enabled
@@ -1544,6 +1591,8 @@ async def run_import(
             result.members_privacy_skipped += 1
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         if resolution.disposition == "created":
+            if provenance_app:
+                stamp_provenance(resolution.member, provenance_app)
             db.add(resolution.member)
             result.members_imported += 1
             written_old_ids.add(old_id)
@@ -1551,9 +1600,15 @@ async def run_import(
         elif resolution.disposition == "updated":
             # _apply_update copies the candidate's rewritten description /
             # note / avatar onto the existing row, so its refs ARE used.
+            # Under the fill policy only some of them may have been (the
+            # ones filling a blank); counting them all as used keeps an
+            # upload nothing references rather than risking the reverse,
+            # and the orphaned-file sweep collects it.
             result.members_updated += 1
-            written_old_ids.add(old_id)
             _used |= member_used
+            if not (resolution.filled and resolution.member.notify_on_front_member_ids):
+                # Fill leaves a notify list the member already has alone.
+                written_old_ids.add(old_id)
         else:
             result.members_skipped += 1
         old_id_to_member[old_id] = resolution.member

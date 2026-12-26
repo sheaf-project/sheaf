@@ -66,6 +66,7 @@ from sheaf.models.watch_token import WatchToken
 from sheaf.schemas.ampersand_import import (
     AmpersandImportOptions,
     AmpersandImportResult,
+    AmpersandPreviewMember,
     AmpersandPreviewSummary,
 )
 from sheaf.schemas.custom_field import value_over_text_cap
@@ -91,9 +92,11 @@ from sheaf.services.import_dedup import (
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_media import (
     ImportImageError,
     StoredImportImage,
@@ -218,6 +221,21 @@ def preview(data: dict) -> AmpersandPreviewSummary:
     summary = AmpersandPreviewSummary(
         system_count=len(_coll(data, "systems")),
         member_count=len(real_members),
+        members=[
+            AmpersandPreviewMember(
+                id=amp_id,
+                name=_coerce_str(m.get("name")) or "unnamed",
+                is_custom_front=bool(m.get("isCustomFront")),
+                # Ampersand has no display name separate from the name.
+                **member_details(
+                    pronouns=m.get("pronouns"),
+                    color=_normalize_color(m.get("color")),
+                    description=m.get("description"),
+                ),
+            )
+            for m in members
+            if (amp_id := _coerce_str(m.get("uuid")))
+        ],
         custom_front_count=len(custom_fronts),
         front_history_count=len(_coll(data, "frontingEntries")),
         tag_count=len(_coll(data, "tags")),
@@ -241,6 +259,32 @@ def preview(data: dict) -> AmpersandPreviewSummary:
         }
     )
     return summary
+
+
+def describe_member(amp_m: dict) -> IncomingMember:
+    """What the match planner is told about one Ampersand member record
+    (custom fronts are members with `isCustomFront` set).
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = clamp_str(_coerce_str(amp_m.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_coerce_str(amp_m.get("uuid")),
+        name_hash=blind_index(name),
+        is_custom_front=bool(amp_m.get("isCustomFront")),
+        refs=[source_ref(APP_AMPERSAND, "members", amp_m.get("uuid"))],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every member and custom front with an id in an Ampersand export, for
+    the match planner."""
+    return [
+        describe_member(amp_m)
+        for amp_m in _coll(data, "members")
+        if _coerce_str(amp_m.get("uuid"))
+    ]
 
 
 # --- Import -----------------------------------------------------------------
@@ -367,16 +411,10 @@ async def run_import(
     # Member cap: count only rows this run would CREATE, before any write.
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        [
-            IncomingMember.of(
-                member,
-                key=_coerce_str(amp_m.get("uuid")),
-                refs=[source_ref(APP_AMPERSAND, "members", amp_m.get("uuid"))],
-            )
-            for member, amp_m in member_candidates
-        ],
+        [describe_member(amp_m) for _, amp_m in member_candidates],
         index=index,
         strategy=options.conflict_strategy,
+        decisions=options.member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
 
@@ -397,6 +435,8 @@ async def run_import(
             warnings.append(privacy_hold_warning(resolution.privacy_held_member_id))
         amp_id = _coerce_str(amp_m.get("uuid")) or ""
         if resolution.disposition == "created":
+            if options.provenance_note:
+                stamp_provenance(resolution.member, "Ampersand")
             db.add(resolution.member)
             created_member_ids.add(resolution.member.id)
             if resolution.member.is_custom_front:

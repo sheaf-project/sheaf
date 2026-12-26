@@ -58,6 +58,7 @@ import json
 import logging
 import uuid
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -125,15 +126,18 @@ from sheaf.services.import_dedup import (
     APP_PLURALSPACE,
     ImportConflictStrategy,
     IncomingMember,
+    MemberResolution,
     load_member_match_index,
     plan_member_matches,
     privacy_hold_warning,
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_list, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_media import (
     ImportImageError,
     store_imported_image,
@@ -424,6 +428,12 @@ def preview(parsed: _ParsedExport) -> PluralspacePreviewSummary:
                 ),
                 roles=[r for r in _list(m.get("role")) if isinstance(r, str)],
                 groups=[g for g in _list(m.get("groups")) if isinstance(g, str)],
+                **member_details(
+                    display_name=m.get("display_name"),
+                    pronouns=m.get("pronouns"),
+                    color=_normalize_color(m.get("color")),
+                    description=m.get("description"),
+                ),
             )
         )
 
@@ -477,6 +487,34 @@ def preview(parsed: _ParsedExport) -> PluralspacePreviewSummary:
 # --- Import ----------------------------------------------------------------
 
 
+def describe_member(m_data: dict) -> IncomingMember:
+    """What the match planner is told about one PluralSpace member record.
+
+    Members and custom fronts share one list, and one id space, in a
+    PluralSpace export.
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = clamp_str(_clean_str(m_data.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_clean_str(m_data.get("id")),
+        name_hash=blind_index(name),
+        is_custom_front=bool(m_data.get("is_custom_front")),
+        refs=[source_ref(APP_PLURALSPACE, "members", m_data.get("id"))],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every member and custom front with an id in a PluralSpace export,
+    for the match planner."""
+    return [
+        describe_member(m_data)
+        for m_data in _list(data.get("members"))
+        if isinstance(m_data, dict) and _clean_str(m_data.get("id"))
+    ]
+
+
 async def run_import(
     parsed: _ParsedExport,
     system: System,
@@ -486,6 +524,8 @@ async def run_import(
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP,
     system_profile: bool = True,
     member_ids: list[str] | None = None,
+    member_resolutions: Mapping[str, MemberResolution] | None = None,
+    provenance_note: bool = True,
     custom_fronts: bool = True,
     member_avatars: bool = True,
     roles_as_tags: bool = True,
@@ -593,18 +633,10 @@ async def run_import(
 
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        [
-            IncomingMember.of(
-                member,
-                key=ps_id,
-                # Members and custom fronts share one list (and one id
-                # space) in a PluralSpace export.
-                refs=[source_ref(APP_PLURALSPACE, "members", ps_id)],
-            )
-            for member, ps_id, _, _ in candidates
-        ],
+        [describe_member(m_data) for m_data in eligible],
         index=index,
         strategy=conflict_strategy,
+        decisions=member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
 
@@ -652,6 +684,9 @@ async def run_import(
     # Members matched under skip: their history attaches, their profile
     # (the avatar pass below included) is left as it is.
     left_as_is: set[uuid.UUID] = set()
+    # Members matched under the fill policy: an avatar goes on only where
+    # the member has none.
+    blanks_only: set[uuid.UUID] = set()
     for (member, ps_id, plaintext_name, is_cf), entry in zip(
         candidates, plan.entries, strict=True
     ):
@@ -669,6 +704,8 @@ async def run_import(
                 privacy_hold_warning(resolution.privacy_held_member_id)
             )
         if resolution.disposition == "created":
+            if provenance_note:
+                stamp_provenance(resolution.member, "PluralSpace")
             db.add(resolution.member)
             if is_cf:
                 result.custom_fronts_imported += 1
@@ -676,6 +713,8 @@ async def run_import(
                 result.members_imported += 1
         elif resolution.disposition == "updated":
             result.members_updated += 1
+            if resolution.filled:
+                blanks_only.add(resolution.member.id)
         else:
             result.members_skipped += 1
             left_as_is.add(resolution.member.id)
@@ -699,6 +738,8 @@ async def run_import(
             ps_id = _clean_str(m_data.get("id"))
             member = ps_id_to_member.get(ps_id) if ps_id else None
             if member is None or member.id in left_as_is:
+                continue
+            if member.id in blanks_only and member.avatar_url:
                 continue
 
             media_path = _clean_str(m_data.get("avatar_media_path"))

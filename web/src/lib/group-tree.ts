@@ -65,6 +65,23 @@ export function getDescendantIds(groupId: string, groups: Group[]): Set<string> 
   return out;
 }
 
+/**
+ * The members of `groupId` and of every group nested under it: what
+ * filtering a member list by a group means everywhere it is offered.
+ * `memberIdsByGroup` is the map `useGroupMemberMap` returns.
+ */
+export function getSubtreeMemberIds(
+  groupId: string,
+  groups: Group[],
+  memberIdsByGroup: Map<string, Set<string>>,
+): Set<string> {
+  const union = new Set<string>();
+  for (const gid of [groupId, ...getDescendantIds(groupId, groups)]) {
+    for (const id of memberIdsByGroup.get(gid) ?? []) union.add(id);
+  }
+  return union;
+}
+
 export interface FlatGroupRow {
   group: Group;
   depth: number;

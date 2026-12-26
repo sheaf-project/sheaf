@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import MemberResolutions, ProvenanceNote
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -24,6 +25,10 @@ class SheafImportOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    # Only has an effect on a PluralPort file another app wrote. Sheaf's own
+    # exports never get the line: a restore puts notes back as they were.
+    provenance_note: ProvenanceNote = True
     system_profile: bool = True
     member_ids: list[str] | None = Field(default=None, max_length=10_000)
     fronts: bool = True

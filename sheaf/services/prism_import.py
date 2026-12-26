@@ -69,6 +69,7 @@ import asyncio
 import base64
 import logging
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -137,15 +138,18 @@ from sheaf.services.import_dedup import (
     APP_PRISM,
     ImportConflictStrategy,
     IncomingMember,
+    MemberResolution,
     load_member_match_index,
     plan_member_matches,
     privacy_hold_warning,
     record_source_refs,
     resolve_member,
     source_ref,
+    stamp_provenance,
 )
 from sheaf.services.import_image_strip import strip_internal_image_refs_md_to_none
 from sheaf.services.import_limits import ClampReport, clamp_str
+from sheaf.services.import_match_preview import member_details
 from sheaf.services.import_media import (
     ImportImageError,
     store_imported_image,
@@ -306,7 +310,20 @@ def preview(parsed: ParsedPrism) -> PrismPreviewSummary:
                     _clean_str(m.get("profilePhotoData"))
                     or _clean_str(m.get("pkAvatarCachedUrl"))
                 ),
-                pluralkit_id=_clean_str(m.get("pluralkitId")),
+                # The same fields the import reads: Prism's notes are the
+                # bio, and its colour only counts when switched on.
+                **member_details(
+                    display_name=_clean_str(m.get("displayName"))
+                    or _clean_str(m.get("pluralkitDisplayName")),
+                    pronouns=m.get("pronouns"),
+                    color=(
+                        _normalize_color(m.get("customColorHex"))
+                        if m.get("customColorEnabled")
+                        else None
+                    ),
+                    pluralkit_id=m.get("pluralkitId"),
+                    description=m.get("notes"),
+                ),
             )
         )
 
@@ -362,6 +379,39 @@ def preview(parsed: ParsedPrism) -> PrismPreviewSummary:
 # --- Import driver ---------------------------------------------------------
 
 
+def describe_headmate(m: dict) -> IncomingMember:
+    """What the match planner is told about one Prism headmate.
+
+    "headmates" is what Prism calls the collection in its own PluralPort
+    source_refs, so a headmate imported from a `.prism` file and the same
+    one arriving in a Prism-written PluralPort file carry the same ref.
+
+    The preview and the run both describe a record through here, so what
+    the preview proposes is what the run decides.
+    """
+    name = clamp_str(_clean_str(m.get("name")) or "unnamed", il.M_NAME)
+    return IncomingMember.build(
+        key=_clean_str(m.get("id")),
+        name_hash=blind_index(name),
+        is_custom_front=False,
+        pluralkit_id=clamp_str(_clean_str(m.get("pluralkitId")), il.M_PLURALKIT_ID),
+        refs=[source_ref(APP_PRISM, "headmates", m.get("id"))],
+        cross_refs=[
+            source_ref(APP_PLURALKIT, "members", m.get("pluralkitId")),
+            source_ref(APP_PLURALKIT, "members", m.get("pluralkitUuid")),
+        ],
+    )
+
+
+def describe_members(data: dict) -> list[IncomingMember]:
+    """Every headmate with an id in a Prism export, for the match planner."""
+    return [
+        describe_headmate(m)
+        for m in _list(data.get("headmates"))
+        if isinstance(m, dict) and _clean_str(m.get("id"))
+    ]
+
+
 @dataclass
 class _MemberHandle:
     """Track each imported member alongside the bits of its source
@@ -376,6 +426,9 @@ class _MemberHandle:
     # skip strategy). Its history still attaches; its profile, images
     # included, is not this import's to change.
     written: bool = True
+    # True when it matched under the fill policy: an image goes on only
+    # where the member has none.
+    blanks_only: bool = False
 
 
 async def run_import(
@@ -387,6 +440,8 @@ async def run_import(
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP,
     system_profile: bool = True,
     member_ids: list[str] | None = None,
+    member_resolutions: Mapping[str, MemberResolution] | None = None,
+    provenance_note: bool = True,
     member_avatars: bool = True,
     roles_as_tags: bool = True,
     member_groups: bool = True,
@@ -499,22 +554,10 @@ async def run_import(
 
     index = await load_member_match_index(db, system)
     plan = plan_member_matches(
-        [
-            IncomingMember.of(
-                member,
-                key=ps_id,
-                # "headmates" is what Prism calls the collection in its own
-                # PluralPort source_refs, so both routes in agree.
-                refs=[source_ref(APP_PRISM, "headmates", ps_id)],
-                cross_refs=[
-                    source_ref(APP_PLURALKIT, "members", source.get("pluralkitId")),
-                    source_ref(APP_PLURALKIT, "members", source.get("pluralkitUuid")),
-                ],
-            )
-            for member, ps_id, _, source in candidates
-        ],
+        [describe_headmate(source) for _, _, _, source in candidates],
         index=index,
         strategy=conflict_strategy,
+        decisions=member_resolutions,
     )
     await enforce_import_member_cap(db, system, plan.new_count)
 
@@ -568,6 +611,8 @@ async def run_import(
                 privacy_hold_warning(resolution.privacy_held_member_id)
             )
         if resolution.disposition == "created":
+            if provenance_note:
+                stamp_provenance(resolution.member, "Prism")
             db.add(resolution.member)
             result.members_imported += 1
         elif resolution.disposition == "updated":
@@ -579,6 +624,7 @@ async def run_import(
             plaintext_name=plaintext_name,
             source=source,
             written=resolution.disposition != "skipped",
+            blanks_only=resolution.filled,
         )
 
     if not ps_id_to_handle:
@@ -604,7 +650,12 @@ async def run_import(
                 continue
             src = handle.source
             subject = f"Headmate {ps_id!r}"
-            inline_b64 = _clean_str(src.get("profilePhotoData"))
+            # Under the fill policy an image only goes where there is none:
+            # a member who already has a picture keeps it, and nothing is
+            # uploaded for a slot that is taken.
+            keep_avatar = handle.blanks_only and bool(handle.member.avatar_url)
+            keep_banner = handle.blanks_only and bool(handle.member.banner_url)
+            inline_b64 = None if keep_avatar else _clean_str(src.get("profilePhotoData"))
             stored_key = None
             if inline_b64:
                 stored_key = await _persist_image_from_b64(
@@ -613,7 +664,7 @@ async def run_import(
                 if stored_key:
                     handle.member.avatar_url = stored_key[:500]
                     result.avatars_imported += 1
-            if not stored_key:
+            if not stored_key and not keep_avatar:
                 cached_url = _clean_str(src.get("pkAvatarCachedUrl"))
                 if cached_url:
                     # Fallback external reference (Prism's cached PluralKit
@@ -628,7 +679,9 @@ async def run_import(
             # The header image is Prism's member banner. Same option, same
             # pipeline and same caps as the avatar; which image it is follows
             # Prism's own source rules (see `_prism_member_header`).
-            banner_b64, banner_url = _prism_member_header(src)
+            banner_b64, banner_url = (
+                (None, None) if keep_banner else _prism_member_header(src)
+            )
             if banner_b64:
                 banner_key = await _persist_image_from_b64(
                     banner_b64, subject, db, user, result.warnings, what="banner"

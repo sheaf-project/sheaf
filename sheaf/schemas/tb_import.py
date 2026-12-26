@@ -9,6 +9,12 @@ mirror that smaller surface.
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sheaf.schemas.import_matching import (
+    ImportPreviewMember,
+    MemberMatchPreview,
+    MemberResolutions,
+    ProvenanceNote,
+)
 from sheaf.services.import_dedup import ImportConflictStrategy
 
 
@@ -20,6 +26,8 @@ class TBImportOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     conflict_strategy: ImportConflictStrategy = ImportConflictStrategy.SKIP
+    member_resolutions: MemberResolutions = None
+    provenance_note: ProvenanceNote = True
     member_ids: list[str] | None = Field(
         default=None,
         max_length=10_000,
@@ -31,9 +39,8 @@ class TBImportOptions(BaseModel):
     groups: bool = True
 
 
-class TBPreviewMember(BaseModel):
-    id: str  # Tupperbox numeric id, stringified for transport
-    name: str
+class TBPreviewMember(ImportPreviewMember):
+    """`id` is the Tupperbox numeric id, stringified for transport."""
 
 
 class TBPreviewSummary(BaseModel):
@@ -44,6 +51,9 @@ class TBPreviewSummary(BaseModel):
     # (so the user can cancel or continue). Mirrors what run_import's clamp
     # pass would record.
     limit_warnings: list[str] = []
+    # What the import would do with each member as things stand, for the
+    # review step. Filled in by the preview endpoint, which knows the roster.
+    member_matches: list[MemberMatchPreview] = []
 
 
 class TBImportResult(BaseModel):

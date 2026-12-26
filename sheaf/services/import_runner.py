@@ -35,7 +35,14 @@ from sheaf.observability.metrics import (
     imports_completed_total,
     imports_started_total,
 )
-from sheaf.services.import_dedup import current_import_job_id
+from sheaf.services.import_dedup import (
+    EVIDENCE_CROSS_REFERENCE,
+    EVIDENCE_DECISION,
+    EVIDENCE_IDENTITY,
+    REASON_SAME_ID_OTHER_ACCOUNT,
+    current_import_job_id,
+    import_match_report,
+)
 from sheaf.services.import_parsing import ImportPayloadError
 from sheaf.services.import_storage import delete_payload
 
@@ -273,6 +280,56 @@ async def _finalize(
     ).inc()
 
 
+_MATCHED_BY = {
+    EVIDENCE_DECISION: "Matched to the member chosen in the review.",
+    EVIDENCE_IDENTITY: (
+        "Matched to a member you already have, by its id in the app it came from."
+    ),
+    EVIDENCE_CROSS_REFERENCE: (
+        "Matched to a member you already have, by an id it has in another app."
+    ),
+}
+
+
+def _report_member_matches(job: ImportJob, matches: list[dict]) -> None:
+    """One event per record that matched an existing member, or that was
+    added as new because it wasn't clear which member it was.
+
+    Structured so a client can show the report its own way: `member_id`
+    is the member the record ended up as, `matched` whether that member
+    already existed, `evidence` what the match rested on and `reason` why a
+    record was left new. The member is named by id only. This log is stored
+    in plaintext and member names are not, so a client resolves the id
+    against the roster it already has.
+    """
+    for item in matches:
+        if item["matched"]:
+            message = _MATCHED_BY.get(
+                item["evidence"], "Matched to a member you already have, by name."
+            )
+        elif item["reason"] == REASON_SAME_ID_OTHER_ACCOUNT:
+            message = (
+                "Added as a new member: one of your members has the same id "
+                "under a different account of the app it came from."
+            )
+        else:
+            message = (
+                "Added as a new member: it shares a name with members you "
+                "already have, and it wasn't clear which was which."
+            )
+        append_event(
+            job,
+            level="info",
+            stage="member_match",
+            message=message,
+            record_ref=item["record_ref"],
+            member_id=item["member_id"],
+            matched=item["matched"],
+            evidence=item["evidence"],
+            reason=item["reason"],
+        )
+
+
 async def run_import_tick(db: AsyncSession) -> dict:
     """One scheduler tick: claim a pending job (if any) and run it.
 
@@ -312,6 +369,10 @@ async def run_import_tick(db: AsyncSession) -> dict:
     # Lets the refs an import records say which job recorded them, without
     # every per-source service having to be handed the job.
     job_token = current_import_job_id.set(job_id)
+    # Collects, as the handler runs, each record it matched to an existing
+    # member or could not settle. Turned into events once the handler is done.
+    matches: list[dict] = []
+    report_token = import_match_report.set(matches)
     try:
         await handler(job, db)
     except Exception as exc:
@@ -366,7 +427,9 @@ async def run_import_tick(db: AsyncSession) -> dict:
         return {"items_processed": 1, "details": f"failed: {job_id}"}
     finally:
         current_import_job_id.reset(job_token)
+        import_match_report.reset(report_token)
 
+    _report_member_matches(job, matches)
     await _finalize(job, db, status=ImportJobStatus.COMPLETE)
     logger.info(
         "import_job %s complete (counts=%s)", job.id, job.counts

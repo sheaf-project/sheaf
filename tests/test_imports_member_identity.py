@@ -48,7 +48,7 @@ def _fronts(client: httpx.Client) -> list[dict]:
 
 def _native(members: list[dict], fronts: list[dict] | None = None) -> dict:
     return {
-        "version": 2,
+        "version": "2",
         "system": {"name": "Identity System"},
         "members": members,
         "fronts": fronts or [],

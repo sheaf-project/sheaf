@@ -6,11 +6,9 @@
  * the import flow's review screen.
  */
 import { apiFetch } from "./api-client";
+import type { ImportPreviewMember, MemberMatch } from "./imports";
 
-export interface PKPreviewMember {
-  id: string;
-  name: string;
-}
+export type PKPreviewMember = ImportPreviewMember;
 
 export interface PKPreviewSummary {
   system_name: string | null;
@@ -21,6 +19,7 @@ export interface PKPreviewSummary {
   earliest_switch: string | null;
   latest_switch: string | null;
   limit_warnings: string[];
+  member_matches: MemberMatch[];
 }
 
 export async function previewImportFromFile(file: File): Promise<PKPreviewSummary> {

@@ -10,11 +10,15 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from sheaf.auth.dependencies import get_current_user
+from sheaf.database import get_db
 from sheaf.models.user import User
 from sheaf.schemas.tb_import import TBPreviewSummary
+from sheaf.services.import_match_preview import preview_member_matches
 from sheaf.services.import_parsing import ImportPayloadError, safe_json_loads_async
+from sheaf.services.tb_import import describe_members
 from sheaf.services.tb_import import preview as build_preview
 
 logger = logging.getLogger("sheaf.import.tb")
@@ -50,8 +54,13 @@ async def _parse_upload(file: UploadFile) -> dict[str, Any]:
 @router.post("/tupperbox/preview", response_model=TBPreviewSummary)
 async def preview_file_import(
     file: UploadFile,
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """Parse a Tupperbox export file and return a summary."""
     data = await _parse_upload(file)
-    return build_preview(data)
+    summary = build_preview(data)
+    summary.member_matches = await preview_member_matches(
+        db, user.id, describe_members(data)
+    )
+    return summary

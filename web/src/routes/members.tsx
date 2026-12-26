@@ -10,6 +10,9 @@ import {
   useUnarchiveMember,
 } from "@/hooks/use-members";
 import { useCustomFields, useMemberFieldValues, useSetMemberFieldValues } from "@/hooks/use-custom-fields";
+import { useGroupMemberMap, useGroups } from "@/hooks/use-groups";
+import { getSubtreeMemberIds } from "@/lib/group-tree";
+import { MemberFilterBar } from "@/components/member-filter-bar";
 import { getMySystem } from "@/lib/systems";
 import { useDateFormatters } from "@/hooks/use-date-formatters";
 import { useAuth } from "@/hooks/use-auth";
@@ -39,6 +42,12 @@ import { MarkdownHelp } from "@/components/markdown-help";
 import { ContentRevisionList } from "@/components/content-revision-list";
 import { DestructiveConfirmDialog } from "@/components/destructive-confirm-dialog";
 import { RelationshipsEditor } from "@/components/relationships-editor";
+import {
+  MemberProfileDetails,
+  MemberProfileIdentity,
+  MemberTagBadges,
+} from "@/components/member-profile";
+import { unwrapValue } from "@/lib/custom-fields";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -48,11 +57,10 @@ import {
 } from "@/lib/api-errors";
 
 const BioEditor = lazy(() => import("@/components/bio-editor").then(m => ({ default: m.BioEditor })));
-const MarkdownPreview = lazy(() => import("@/components/bio-editor").then(m => ({ default: m.MarkdownPreview })));
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { DatePicker } from "@/components/date-picker";
 import { SliderInput } from "@/components/slider-field";
-import { formatSliderValue, sliderOptions } from "@/lib/slider-fields";
+import { sliderOptions } from "@/lib/slider-fields";
 import { PageHeader } from "@/components/page-header";
 import { BookOpen, History, MessageSquare, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -431,20 +439,6 @@ function MemberForm({
 //  - slider            -> string (the range input's value), coerced to a
 //                         number on save when non-empty
 type FieldEditValue = string | boolean | string[];
-
-/** Strip the legacy {v: ...} envelope; everything else is passed through. */
-function unwrapValue(raw: unknown): unknown {
-  if (
-    raw != null &&
-    typeof raw === "object" &&
-    !Array.isArray(raw) &&
-    Object.keys(raw as object).length === 1 &&
-    "v" in (raw as object)
-  ) {
-    return (raw as { v: unknown }).v;
-  }
-  return raw;
-}
 
 /**
  * Server-side cap on a custom-field value's text (see
@@ -926,12 +920,7 @@ function MemberTagsEditor({ memberId }: { memberId: string }) {
               );
             })
           : memberTags && memberTags.length > 0
-            ? memberTags.map((t) => (
-                <Badge key={t.id} variant="outline" className="gap-1.5">
-                  <ColorDot color={t.color} />
-                  {t.name}
-                </Badge>
-              ))
+            ? <MemberTagBadges tags={memberTags} />
             : (
               <span className="text-xs text-muted-foreground">
                 No tags assigned.
@@ -1121,36 +1110,8 @@ function MemberView({
   onEdit: () => void;
   onClose: () => void;
 }) {
-  const { data: fields } = useCustomFields();
-  const { data: values } = useMemberFieldValues(member.id);
-  const { data: allMembers } = useMembers();
   const { data: safety } = useQuery({ queryKey: ["system-safety"], queryFn: getSystemSafety });
-  const { data: system } = useQuery({ queryKey: ["system", "me"], queryFn: getMySystem });
-  const { formatBirthday, formatDate } = useDateFormatters();
   const [showRevisions, setShowRevisions] = useState(false);
-
-  const fieldDisplay = useMemo(() => {
-    if (!fields || !values) return [];
-    const byField = new Map(fields.map((f) => [f.id, f]));
-    const valMap: Record<string, string> = {};
-    for (const v of values) {
-      const field = byField.get(v.field_id);
-      const raw = unwrapValue(v.value);
-      if (field?.field_type === "slider") {
-        // The same reading the public profile shows ("62%", "172.5 cm").
-        valMap[v.field_id] = formatSliderValue(raw, sliderOptions(field.options));
-        continue;
-      }
-      valMap[v.field_id] = Array.isArray(raw)
-        ? raw.map(String).join(", ")
-        : typeof raw === "object" && raw !== null
-          ? ""
-          : String(raw ?? "");
-    }
-    return fields
-      .filter((f) => valMap[f.id])
-      .map((f) => ({ name: f.name, value: valMap[f.id], privacy: f.privacy }));
-  }, [fields, values]);
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -1192,78 +1153,10 @@ function MemberView({
           </div>
         </DialogHeader>
         <div className="space-y-4">
-          {member.banner_url && (
-            <img
-              src={member.banner_url}
-              alt=""
-              className="aspect-[3/1] w-full rounded-md object-cover"
-            />
-          )}
-          {/* Header: avatar + name + pronouns */}
-          <div className="flex items-center gap-4">
-            <Avatar className="size-16">
-              {member.avatar_url && <AvatarImage src={member.avatar_url} />}
-              <AvatarFallback
-                className="text-xl"
-                style={member.color ? { backgroundColor: member.color, color: "#fff" } : undefined}
-              >
-                {member.emoji?.trim() || member.name.charAt(0).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
-            <div>
-              <p className="text-lg font-semibold">
-                {member.emoji && <span className="mr-1.5">{member.emoji}</span>}
-                {member.display_name || member.name}
-                {member.archived_at && (
-                  <Badge variant="secondary" className="ml-2 align-middle">
-                    Archived
-                  </Badge>
-                )}
-              </p>
-              {member.display_name && (
-                <p className="text-sm text-muted-foreground">{member.name}</p>
-              )}
-              {member.pronouns && (
-                <p className="text-sm text-muted-foreground">{member.pronouns}</p>
-              )}
-              {member.birthday && (
-                <p className="text-sm text-muted-foreground">
-                  {formatBirthday(member.birthday)}
-                </p>
-              )}
-              {member.pluralkit_id && (
-                <p className="text-xs text-muted-foreground font-mono">
-                  PK: {member.pluralkit_id}
-                </p>
-              )}
-              {system?.show_member_created_date && (
-                <p className="text-xs text-muted-foreground">
-                  Created {formatDate(member.created_at)}
-                </p>
-              )}
-            </div>
-          </div>
-
-          {/* Bio */}
-          {member.description && (
-            <div className="rounded-md border bg-muted/30 px-3 py-2">
-              <Suspense fallback={<p className="text-sm text-muted-foreground">Loading...</p>}>
-                <MarkdownPreview content={member.description} />
-              </Suspense>
-            </div>
-          )}
-
-          {/* Notes — scratchpad surface, deliberately separate from bio */}
-          {member.note && (
-            <div className="rounded-md border border-dashed bg-muted/20 px-3 py-2">
-              <p className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Notes
-              </p>
-              <Suspense fallback={<p className="text-sm text-muted-foreground">Loading...</p>}>
-                <MarkdownPreview content={member.note} />
-              </Suspense>
-            </div>
-          )}
+          {/* The profile itself is shared with the profile popup
+              (components/member-profile.tsx), so the two cannot drift. What
+              this view adds around it is everything that edits. */}
+          <MemberProfileIdentity member={member} />
 
           {/* Bio revisions */}
           {showRevisions && (
@@ -1291,31 +1184,8 @@ function MemberView({
             </div>
           )}
 
-          {/* Custom fields */}
-          {fieldDisplay.length > 0 && (
-            <div className="space-y-1">
-              {fieldDisplay.map((f) => (
-                <div key={f.name} className="flex items-baseline gap-2 text-sm">
-                  <span className="text-muted-foreground">{f.name}:</span>
-                  <span className="min-w-0 wrap-anywhere">{f.value}</span>
-                  {/* Same read-only level tag the editor shows, so the two
-                      views of a member never disagree about who can see a
-                      field. */}
-                  <PrivacyLevelTag level={f.privacy} />
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Relationships (read-only; managed from the editor) */}
-          <RelationshipsEditor
-            nodeId={member.id}
-            scope="member"
-            readOnly
-            nodes={(allMembers ?? [])
-              .filter((m) => m.id !== member.id)
-              .map((m) => ({ id: m.id, name: m.display_name || m.name }))}
-          />
+          {/* Custom fields and relationships, both read-only here */}
+          <MemberProfileDetails member={member} />
 
           {/* Tags */}
           <MemberTagsEditor memberId={member.id} />
@@ -1409,6 +1279,34 @@ export function MembersPage() {
     () => members?.filter((m) => m.archived_at == null) ?? [],
     [members],
   );
+
+  // Narrowing the roster: a search over name, display name and pronouns, and
+  // one group (with everything nested under it), both at once when both are
+  // set. Page state only; the member deep link below is not affected by it.
+  const { data: groups } = useGroups();
+  const groupMemberMap = useGroupMemberMap();
+  const [search, setSearch] = useState("");
+  const [groupFilter, setGroupFilter] = useState<string | null>(null);
+  // A group deleted while it was the filter stops being one.
+  const activeGroupId =
+    groupFilter !== null && groups?.some((g) => g.id === groupFilter)
+      ? groupFilter
+      : null;
+  const shownMembers = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    const inGroup =
+      activeGroupId !== null
+        ? getSubtreeMemberIds(activeGroupId, groups ?? [], groupMemberMap)
+        : null;
+    if (!needle && !inGroup) return activeMembers;
+    return activeMembers.filter((m) => {
+      if (inGroup && !inGroup.has(m.id)) return false;
+      if (!needle) return true;
+      return [m.name, m.display_name, m.pronouns].some((v) =>
+        v ? v.toLowerCase().includes(needle) : false,
+      );
+    });
+  }, [activeMembers, search, activeGroupId, groups, groupMemberMap]);
 
   // Archiving may require re-auth, but only when the System Safety "archive"
   // category is enabled. Unlike delete, archive has no grace period: the tier
@@ -1589,25 +1487,40 @@ export function MembersPage() {
         </div>
       ) : activeMembers.length > 0 ? (
         (() => {
-          const realMembers = activeMembers.filter((m) => !m.is_custom_front);
-          const customFronts = activeMembers.filter((m) => m.is_custom_front);
+          const realMembers = shownMembers.filter((m) => !m.is_custom_front);
+          const customFronts = shownMembers.filter((m) => m.is_custom_front);
           return (
-            <div className="space-y-8">
-              <MemberGrid members={realMembers} onView={setViewing} />
-              {customFronts.length > 0 && (
-                <div className="space-y-3">
-                  <div className="flex items-baseline justify-between">
-                    <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
-                      Custom fronts
-                    </h2>
-                    <p className="text-xs text-muted-foreground">
-                      Non-counting fronting states (e.g. Asleep, Away).
-                    </p>
-                  </div>
-                  <MemberGrid members={customFronts} onView={setViewing} />
+            <>
+              <MemberFilterBar
+                search={search}
+                onSearchChange={setSearch}
+                groups={groups ?? []}
+                activeGroupId={activeGroupId}
+                onGroupChange={setGroupFilter}
+                shown={shownMembers.length}
+                total={activeMembers.length}
+              />
+              {shownMembers.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No members match.</p>
+              ) : (
+                <div className="space-y-8">
+                  <MemberGrid members={realMembers} onView={setViewing} />
+                  {customFronts.length > 0 && (
+                    <div className="space-y-3">
+                      <div className="flex items-baseline justify-between">
+                        <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">
+                          Custom fronts
+                        </h2>
+                        <p className="text-xs text-muted-foreground">
+                          Non-counting fronting states (e.g. Asleep, Away).
+                        </p>
+                      </div>
+                      <MemberGrid members={customFronts} onView={setViewing} />
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
+            </>
           );
         })()
       ) : (
