@@ -100,6 +100,14 @@ CASES = [
         "![ref]\n\n[ref]: /shortcut.png",
         {"/shortcut.png"},
     ),
+    # ``^[...]`` is an inline footnote to markdown-it's footnote plugin and
+    # nothing at all to remark-gfm, which prints the ``^[`` and ``]`` and
+    # renders the image between them where it stands.
+    (
+        "inline_footnote_syntax",
+        "note ^[![alt](/inline-footnote.png)] after",
+        {"/inline-footnote.png"},
+    ),
 ]
 
 
@@ -128,3 +136,21 @@ def test_footnote_image_regresses_without_the_plugin() -> None:
     """
     text = "ref[^1]\n\n[^1]: ![alt](/canary.png)"
     assert "/canary.png" in _server_set(text)
+
+
+# An inline footnote that mentions a defined footnote, with that footnote then
+# referenced again: the footnote plugin overwrote its own bookkeeping for the
+# definition and raised KeyError on the next reference, which reached the user
+# as a 500 when saving a bio. The third document is the shape a fuzzer found.
+INLINE_FOOTNOTE_CRASHERS = [
+    "[^1]: x\n\n^[a [^1] b]\n\nlater [^1]",
+    "[^1]: x\n\n^[[^1]] [^1]",
+    "[^1]:\n- ^[[^1]\n\t]",
+]
+
+
+@pytest.mark.parametrize("markdown", INLINE_FOOTNOTE_CRASHERS)
+def test_inline_footnote_mentioning_a_footnote_does_not_raise(markdown: str) -> None:
+    assert _server_set(markdown) == set()
+    # Same text with an image in it, so the parser is certain to run.
+    assert _server_set(markdown + " ![alt](/still-seen.png)") == {"/still-seen.png"}

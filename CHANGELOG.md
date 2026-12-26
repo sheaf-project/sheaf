@@ -24,6 +24,7 @@ All notable changes to Sheaf are documented here. The format is based on [Keep a
 - **Replacing a member's description on import keeps the old one.** The `update` option used to overwrite a matched member's description outright. The description it replaces is now saved to the member's revision history first, the same as when it is edited by hand.
 - **The member-limit warning on the import screen counts new members only.** It used to count every member in the file, so re-importing a roster you already had could be refused in the browser for being over a limit it would not have touched.
 - **One import runs at a time per system.** A second import queued alongside waits for the first to finish instead of reading the same roster and creating the same members again.
+- **Member lists are served far faster.** Every member in a response had its bio parsed as Markdown on the way out, to find embedded images whose links need signing, whether or not it held an image. That parse cost many times more than everything else done to the member, decryption included, and it ran for every member of every tag, group and roster request. Text with no image in it is now passed straight through. A request for the members of a 300-member tag with ordinary bios went from about 195 ms to about 21 ms on a test instance, and since the work held up whatever else the same server process was answering, a client asking for several tags at once no longer slows unrelated requests alongside it. System descriptions and journal entries take the same shortcut. A bio that does embed an image is parsed as before.
 
 ### Security
 
@@ -36,6 +37,7 @@ All notable changes to Sheaf are documented here. The format is based on [Keep a
 - **A failed Tupperbox import writes nothing.** That importer committed partway through, a leftover from before imports ran as background jobs, so a failure after that point left its members in place under a job marked failed. It now commits with the job like every other source.
 - **What an import brings in shows up as soon as it finishes.** The web app went on showing the members, groups and other lists it had loaded before the import ran until they next refreshed by themselves, which could take half a minute or a switch away from the tab and back. The import's report page now refreshes them when the import it is showing finishes.
 - **The member-limit check counts what the import will actually create.** It was computed separately from the matching and could disagree with it for a PluralKit member whose id was new but whose name matched, counting a member as new that was then matched.
+- **A bio that wraps a footnote reference in `^[...]` can be saved.** Text such as `^[see [^1]]`, with the same footnote referenced again further on, failed to save with a server error. `^[...]` was being read as an inline footnote, which the app's own Markdown renderer has never supported (it shows the brackets as text), and reading it that way tripped a fault in the footnote handling. It is now treated as the plain text the renderer shows.
 
 ## [1.7.3] - 2026-11-23
 
