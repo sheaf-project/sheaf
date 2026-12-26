@@ -36,6 +36,20 @@ def test_update_member(auth_client: httpx.Client):
     assert resp.json()["pronouns"] == "they/them"
 
 
+def test_bio_with_inline_footnote_syntax_saves(auth_client: httpx.Client):
+    """`^[...]` around a footnote reference used to fail the save with a 500."""
+    bio = "[^1]: a note\n\n^[see [^1]]\n\nand again[^1]"
+    resp = auth_client.post("/v1/members", json={"name": "Footnoted", "description": bio})
+    assert resp.status_code == 201
+    member_id = resp.json()["id"]
+    assert resp.json()["description"] == bio
+
+    with_image = bio + "\n\n![pic](https://example.org/pic.png)"
+    resp = auth_client.patch(f"/v1/members/{member_id}", json={"description": with_image})
+    assert resp.status_code == 200
+    assert resp.json()["description"].startswith(bio)
+
+
 def test_delete_member(auth_client: httpx.Client):
     resp = auth_client.post("/v1/members", json={"name": "ToDelete"})
     member_id = resp.json()["id"]

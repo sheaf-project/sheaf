@@ -64,6 +64,14 @@ _MARKDOWN.inline.ruler.at("image", _image_with_source_span)
 # renders the image.  Enabling the plugin keeps the server's image set a
 # superset of the client's.
 _MARKDOWN.use(footnote_plugin)
+# The plugin also brings inline footnotes (``^[text]``), which are not GFM: the
+# web renderer shows the ``^[`` and ``]`` as text and renders what is between
+# them in place, images included. Parsing them here would move those images
+# into a footnote this module never walks, so the rule stays off. It is also
+# the only way into a plugin bug: an inline footnote that mentions a defined
+# footnote (``^[see [^1]]``) leaves that footnote's bookkeeping overwritten,
+# and the next reference to it raises KeyError.
+_MARKDOWN.disable("footnote_inline")
 
 
 def _line_offsets(text: str) -> list[int]:
@@ -151,11 +159,46 @@ def _raw_block_images(raw: str, raw_start: int, env: dict) -> Iterator[MarkdownI
         yield _image_from_token(token, raw_start + start, raw_start + end)
 
 
-def iter_markdown_images(text: str | None) -> Iterator[MarkdownImage]:
-    """Yield images the CommonMark renderer recognizes, in source order."""
+# Every image, in this parser and in the web renderer alike, opens with these
+# two characters side by side.
+_IMAGE_OPENER = "!["
 
-    if not text:
+
+def iter_markdown_images(text: str | None) -> Iterator[MarkdownImage]:
+    """Yield images the CommonMark renderer recognizes, in source order.
+
+    Text that does not contain ``![`` is answered without parsing. That is an
+    exact shortcut, not an approximation:
+
+    * The only producer of an image token is the inline image rule, and it
+      matches only at a ``!`` immediately followed by ``[``.
+    * The inline rules never see those two characters adjacent unless the
+      source has them adjacent. Block parsing hands the inline parser slices of
+      source lines with their container markers (``>``, list bullets, heading
+      hashes, indentation) removed from the front and the line breaks kept
+      between them, and the only rewriting before that is of line endings and
+      NULs, so nothing between a ``!`` and a ``[`` is ever deleted. Escapes and
+      character references (``!\\[``, ``!&#91;``) produce literal text, not
+      syntax.
+
+    The same holds for the web renderer, whose image construct also starts at
+    ``![``, so the shortcut cannot hide an image a client would draw.
+
+    It matters because the parse is pure Python and costs far more than
+    everything else done to a row on the way out (decrypting it included), and
+    because every serialisation of a member, system, or journal entry comes
+    through here to sign its image URLs. Most text has no image in it.
+    ``tests/test_markdown_images_fast_path.py`` holds the shortcut to the
+    parser's own answer.
+    """
+
+    if not text or _IMAGE_OPENER not in text:
         return
+    yield from _parse_markdown_images(text)
+
+
+def _parse_markdown_images(text: str) -> Iterator[MarkdownImage]:
+    """The full parse behind `iter_markdown_images`, with no shortcut."""
 
     env: dict = {}
     block_tokens = _MARKDOWN.parse(text, env)
