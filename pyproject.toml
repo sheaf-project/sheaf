@@ -29,7 +29,16 @@ dependencies = [
     "pywebpush>=2.0.0",
     "croniter>=2.0.0",
     "prometheus-client>=0.20.0",
-    "Pillow>=13.0.0",  # 13.0.0 patches ~50 image-parsing CVEs (JPEG/TIFF/PDF/GIF decoders, bomb-check bypasses); all <13.0.0 vulnerable
+    # 13.0.0 patches ~50 image-parsing CVEs (JPEG/TIFF/PDF/GIF decoders,
+    # bomb-check bypasses); all <13.0.0 vulnerable.
+    #
+    # A scanner will still flag 13.0.0 for GHSA-rr9w-vmjp-9cg9 (SIGFPE on
+    # integer division/modulo in ImageMath). There is no release to move to:
+    # upstream has published no fix, and 13.0.0 is the newest version. It also
+    # does not reach us - the bug is in ImageMath's expression evaluator, and
+    # we import Image / ImageSequence / UnidentifiedImageError and nothing
+    # else. Re-check when a 13.0.1 appears.
+    "Pillow>=13.0.0",
     "nh3>=0.2.18",
     # Bundled IANA tz database so zoneinfo works deterministically regardless of
     # the container base image (python:3.12-slim does not reliably ship
